@@ -109,6 +109,20 @@ class PtoStack extends cdk.Stack {
       secretStringValue: SecretValue.unsafePlainText('{"key":"REPLACE_AFTER_DEPLOY"}'),
     });
 
+    // ── S3 for signed PTO request PDFs ───────────────────────────────────────
+    // Private. The app hands out 5-minute signed links to people allowed to see
+    // a request. Kept if the stack is ever deleted; versioned so a replaced or
+    // overwritten file can still be recovered.
+    const pdfBucket = new s3.Bucket(this, 'PdfBucket', {
+      bucketName: `illuminate-pto-pdfs-${this.account}`,
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      enforceSSL: true,
+      versioned: true,
+      objectOwnership: s3.ObjectOwnership.BUCKET_OWNER_ENFORCED,
+      removalPolicy: RemovalPolicy.RETAIN,
+    });
+
     // ── Lambda ───────────────────────────────────────────────────────────────
     const apiFunction = new lambda.Function(this, 'ApiFunction', {
       code: lambda.Code.fromAsset(path.join(__dirname, '../../backend'), {
@@ -125,7 +139,8 @@ class PtoStack extends cdk.Stack {
         COGNITO_USER_POOL_ID:       userPool.userPoolId,
         COGNITO_CLIENT_ID:          appClient.userPoolClientId,
         ANTHROPIC_API_KEY_SECRET_ARN: anthropicSecret.secretArn,
-        NODE_ENV:                   'production',
+        PDF_BUCKET:                 pdfBucket.bucketName,
+        NODE_ENV:                  'production',
         AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1',
       },
       vpc,
@@ -137,6 +152,8 @@ class PtoStack extends cdk.Stack {
 
     dbSecret.grantRead(apiFunction);
     anthropicSecret.grantRead(apiFunction);
+    pdfBucket.grantPut(apiFunction);   // upload only, no delete
+    pdfBucket.grantRead(apiFunction);  // needed to sign view links
 
     // ── API Gateway REST ─────────────────────────────────────────────────────
     // Auth is handled inside Lambda (middleware/auth.js verifies Cognito JWTs)
@@ -224,6 +241,10 @@ class PtoStack extends cdk.Stack {
     new CfnOutput(this, 'S3BucketName', {
       value: siteBucket.bucketName,
       description: 'S3 bucket for frontend deployment',
+    });
+    new CfnOutput(this, 'PdfBucketName', {
+      value: pdfBucket.bucketName,
+      description: 'Private S3 bucket for signed PTO request PDFs',
     });
     new CfnOutput(this, 'DbSecretArn', {
       value: dbSecret.secretArn,

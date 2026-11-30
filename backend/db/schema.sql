@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS pto_requests (
   note        TEXT,
   half_day_note TEXT,
   source      VARCHAR(50)    DEFAULT 'manual',            -- manual | pdf
+  pdf_key     TEXT,                                       -- S3 key of the signed form (PDF_BUCKET)
   approved_by INTEGER        REFERENCES users(id),
   created_at  TIMESTAMP      DEFAULT NOW(),
   updated_at  TIMESTAMP      DEFAULT NOW()
