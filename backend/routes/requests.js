@@ -3,6 +3,7 @@ const { query } = require('../db/pool');
 const { requireRole } = require('../middleware/rbac');
 const { canActOn } = require('../middleware/currentUser');
 const P = require('../lib/policy');
+const pdfStore = require('../lib/pdfStore');
 
 const router = Router();
 
@@ -20,6 +21,7 @@ const REQUEST_SELECT = `
     r.status,
     COALESCE(r.note, '') AS note,
     r.source,
+    (r.pdf_key IS NOT NULL) AS "hasPdf",
     r.approved_by        AS "approvedBy",
     r.created_at         AS "createdAt"
   FROM pto_requests r
@@ -94,11 +96,13 @@ router.get('/', async (req, res, next) => {
 });
 
 // POST /api/requests
-// Body: { userId, bucket, from, to, part?, halfFirst?, halfLast?, note?, source? }
+// Body: { userId, bucket, from, to, part?, halfFirst?, halfLast?, note?, source?, pdfBase64? }
 // `days` from the client is ignored; the server works it out.
+// pdfBase64: the signed request form, kept so it can be opened later.
 router.post('/', async (req, res, next) => {
   try {
-    const { userId, bucket, from, to, part, halfFirst, halfLast, note, source } = req.body;
+    const { userId, bucket, from, to, part, halfFirst, halfLast, note, source, pdfBase64 } = req.body;
+    if (pdfBase64) pdfStore.decode(pdfBase64); // reject a bad file before anything is saved
 
     const target = await query(
       `SELECT id, name, active, manager_id, TO_CHAR(hire_date,'YYYY-MM-DD') AS hire FROM users WHERE id = $1`,
@@ -148,16 +152,67 @@ router.post('/', async (req, res, next) => {
       }
     }
 
+    const pdfKey = pdfBase64 ? await pdfStore.save(emp.id, pdfBase64) : null;
+
     const result = await query(
-      `INSERT INTO pto_requests (user_id, bucket, from_date, to_date, days, half_day_note, note, source)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      `INSERT INTO pto_requests (user_id, bucket, from_date, to_date, days, half_day_note, note, source, pdf_key)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
        RETURNING id`,
-      [emp.id, bucket, from, to, days, halfNote, note || '', source === 'pdf' ? 'pdf' : 'manual']
+      [emp.id, bucket, from, to, days, halfNote, note || '', source === 'pdf' ? 'pdf' : 'manual', pdfKey]
     );
     const full = await query(REQUEST_SELECT + ` WHERE r.id = $1`, [result.rows[0].id]);
     res.status(201).json({ ...full.rows[0], warning });
   } catch (err) {
-    if (err instanceof P.PolicyError) return res.status(err.status).json({ error: err.message });
+    if (err instanceof P.PolicyError || err instanceof pdfStore.PdfError) return res.status(err.status).json({ error: err.message });
+    next(err);
+  }
+});
+
+// The request plus its owner, for the PDF routes
+async function loadWithOwner(id) {
+  const r = await query(
+    `SELECT r.id, r.user_id, TO_CHAR(r.from_date,'YYYY-MM-DD') AS day, r.pdf_key, u.name, u.manager_id
+       FROM pto_requests r JOIN users u ON u.id = r.user_id WHERE r.id = $1`,
+    [parseInt(id)]
+  );
+  return r.rows[0] || null;
+}
+
+// GET /api/requests/:id/pdf  -> { url }  (a link that works for 5 minutes)
+// Anyone who can see the request: the employee, their manager, admins.
+router.get('/:id/pdf', async (req, res, next) => {
+  try {
+    const row = await loadWithOwner(req.params.id);
+    if (!row || !canActOn(req, { id: row.user_id, manager_id: row.manager_id })) {
+      return res.status(404).json({ error: 'Request not found' });
+    }
+    if (!row.pdf_key) return res.status(404).json({ error: 'No PDF is attached to this request.' });
+    const url = await pdfStore.link(row.pdf_key, `${row.name} PTO ${row.day}.pdf`);
+    res.json({ url });
+  } catch (err) {
+    if (err instanceof pdfStore.PdfError) return res.status(err.status).json({ error: err.message });
+    next(err);
+  }
+});
+
+// PUT /api/requests/:id/pdf  Body: { pdfBase64 }
+// Attach the signed form to an existing request (manager for their reports, admin for anyone).
+// Replacing a PDF that is already there is admin only; the old file is kept in storage.
+router.put('/:id/pdf', requireRole('manager', 'admin'), async (req, res, next) => {
+  try {
+    const row = await loadWithOwner(req.params.id);
+    if (!row || !canActOn(req, { id: row.user_id, manager_id: row.manager_id })) {
+      return res.status(404).json({ error: 'Request not found' });
+    }
+    if (row.pdf_key && req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'This request already has a PDF. Only an admin can replace it.' });
+    }
+    const key = await pdfStore.save(row.user_id, req.body?.pdfBase64);
+    await query(`UPDATE pto_requests SET pdf_key = $1, updated_at = NOW() WHERE id = $2`, [key, row.id]);
+    const full = await query(REQUEST_SELECT + ` WHERE r.id = $1`, [row.id]);
+    res.json(full.rows[0]);
+  } catch (err) {
+    if (err instanceof pdfStore.PdfError) return res.status(err.status).json({ error: err.message });
     next(err);
   }
 });

@@ -118,6 +118,8 @@ export default function Dashboard() {
   const [pdfParsing,   setPdfParsing]   = useState(false);
   const [pdfResult,    setPdfResult]    = useState(null);
   const [pdfError,     setPdfError]     = useState("");
+  const [pdfData,      setPdfData]      = useState(null);   // base64 of the dropped PDF, saved with the request
+  const [pdfBusyId,    setPdfBusyId]    = useState(null);
   const [isDragging,   setIsDragging]   = useState(false);
   const [saving,       setSaving]       = useState(false);
   const [expandedBucket, setExpandedBucket] = useState(null);
@@ -190,6 +192,59 @@ export default function Dashboard() {
       const res = await client.put(`/requests/${id}/${action}`);
       setRequests(prev => prev.map(r => r.id !== id ? r : res.data));
     } catch (err) { console.error(err); }
+  }
+
+  // ─── Request PDFs ───────────────────────────────────────────────────────────
+  // Opens the signed form in a new tab. The tab is opened right away (so the
+  // popup blocker allows it) and pointed at the short-lived link once we have it.
+  async function openPdf(id) {
+    setNotice("");
+    const w = window.open("", "_blank");
+    if (w) w.document.write("<p style='font-family:sans-serif;color:#555'>Opening PDF…</p>");
+    try {
+      const { data } = await client.get(`/requests/${id}/pdf`);
+      if (w) w.location.href = data.url; else window.location.href = data.url;
+    } catch (err) {
+      if (w) w.close();
+      setNotice("Couldn't open the PDF: " + (err.response?.data?.error || err.message));
+    }
+  }
+
+  // Attach (or, for admins, replace) the signed form on an existing request.
+  function attachPdf(id, file) {
+    setNotice("");
+    if (!file) return;
+    if (file.type !== "application/pdf") { setNotice("Please choose a PDF file."); return; }
+    const reader = new FileReader();
+    reader.onload = async evt => {
+      setPdfBusyId(id);
+      try {
+        const res = await client.put(`/requests/${id}/pdf`, { pdfBase64: evt.target.result.split(",")[1] }, { timeout: 60000 });
+        setRequests(prev => prev.map(r => r.id !== id ? r : res.data));
+      } catch (err) {
+        setNotice("Couldn't attach the PDF: " + (err.response?.data?.error || err.message));
+      } finally { setPdfBusyId(null); }
+    };
+    reader.readAsDataURL(file);
+  }
+
+  // View / Attach / Replace controls for one request
+  function pdfControls(r) {
+    const btn = { padding:"2px 8px", borderRadius:5, border:"1px solid #f0d98a", background:"#FFF8E7", color:"#8a5a00", fontSize:11, fontWeight:700, cursor:"pointer", fontFamily:"inherit", whiteSpace:"nowrap" };
+    if (pdfBusyId === r.id) return <span style={{ fontSize:11, color:"#aaa" }}>Uploading…</span>;
+    const picker = (label, title, style) => (
+      <label title={title} style={{ ...btn, ...style }} onClick={e=>e.stopPropagation()}>
+        {label}
+        <input type="file" accept="application/pdf" style={{ display:"none" }} onChange={e=>{ attachPdf(r.id, e.target.files[0]); e.target.value=""; }}/>
+      </label>
+    );
+    return (
+      <span style={{ display:"inline-flex", gap:4, alignItems:"center" }}>
+        {r.hasPdf && <button title="Open the signed request form" onClick={e=>{ e.stopPropagation(); openPdf(r.id); }} style={btn}>📄 View PDF</button>}
+        {!r.hasPdf && isManager && picker("📎 Attach PDF", "Upload the signed request form", { background:"#fff", color:"#888", borderColor:"#ddd" })}
+        {r.hasPdf && isAdmin && picker("↻", "Replace the PDF (the old file is kept in storage)", { background:"#fff", color:"#aaa", borderColor:"#eee", padding:"2px 6px" })}
+      </span>
+    );
   }
 
   async function submitReq() {
@@ -348,11 +403,12 @@ export default function Dashboard() {
   // ─── PDF ────────────────────────────────────────────────────────────────────
   const processPdfFile = useCallback(async (file) => {
     if (!file || file.type !== "application/pdf") { setPdfError("Please drop a PDF file."); return; }
-    setPdfParsing(true); setPdfError(""); setPdfResult(null); setModal("pdf");
+    setPdfParsing(true); setPdfError(""); setPdfResult(null); setPdfData(null); setModal("pdf");
     const reader = new FileReader();
     reader.onload = async evt => {
       try {
         const base64Data = evt.target.result.split(",")[1];
+        setPdfData(base64Data);
         const res = await client.post('/pdf/parse', { base64Data, employeeNames: employees.filter(e=>e.active!==false).map(e=>e.name) });
         setPdfResult(res.data);
       } catch { setPdfError("Could not parse the PDF. Check that the Anthropic key is configured."); }
@@ -372,16 +428,16 @@ export default function Dashboard() {
     if (!emp||!pdfResult.from||!pdfResult.to) return;
     setSaving(true);
     try {
-      const res = await client.post('/requests', { userId:emp.id, bucket:pdfResult.bucket||"vacation", from:pdfResult.from, to:pdfResult.to, ...pdfHalfFlags(pdfResult), note:pdfResult.note||"", source:"pdf" });
+      const res = await client.post('/requests', { userId:emp.id, bucket:pdfResult.bucket||"vacation", from:pdfResult.from, to:pdfResult.to, ...pdfHalfFlags(pdfResult), note:pdfResult.note||"", source:"pdf", pdfBase64:pdfData||undefined }, { timeout: 60000 });
       const { warning, ...row } = res.data;
       if (warning) setNotice(warning);
       setRequests(p => [row, ...p]);
-      setPdfResult(null); setPdfError(""); setModal(null); setTab("requests"); setStatusF("pending");
+      setPdfResult(null); setPdfError(""); setPdfData(null); setModal(null); setTab("requests"); setStatusF("pending");
     } catch(err) { setPdfError("Failed to save request: " + (err.response?.data?.error || err.message)); }
     finally { setSaving(false); }
   }
 
-  const closeModal = () => { setModal(null); setImportRows([]); setImportErr(""); setPdfResult(null); setPdfError(""); setPdfParsing(false); setExpandedBucket(null); setBonusInput(""); setEditEmp(null); setEditForm(null); setReqError(""); setConfirmLeave(false); setTermDate(""); setRollPreview(null); setRollError(""); setRollDone(""); };
+  const closeModal = () => { setModal(null); setImportRows([]); setImportErr(""); setPdfResult(null); setPdfError(""); setPdfParsing(false); setPdfData(null); setExpandedBucket(null); setBonusInput(""); setEditEmp(null); setEditForm(null); setReqError(""); setConfirmLeave(false); setTermDate(""); setRollPreview(null); setRollError(""); setRollDone(""); };
 
   function openEdit(e, emp) {
     e.stopPropagation();
@@ -663,7 +719,8 @@ export default function Dashboard() {
                         <div style={{ display:"flex", alignItems:"center", gap:7 }}>
                           <p style={{ margin:0, fontWeight:600, fontSize:14, color:"#111111" }}>{req.employeeName}</p>
                           {req.employeeActive===false && <span style={{ padding:"2px 6px", background:"#eee", borderRadius:4, fontSize:10, fontWeight:700, color:"#777" }}>Former</span>}
-                          {req.source==="pdf" && <span style={{ padding:"2px 6px", background:"#FFF8E7", borderRadius:4, fontSize:10, fontWeight:700, color:"#B76E00" }}>📄 PDF</span>}
+                          {req.source==="pdf" && !req.hasPdf && <span title="Imported from a PDF (file not saved)" style={{ padding:"2px 6px", background:"#FFF8E7", borderRadius:4, fontSize:10, fontWeight:700, color:"#B76E00" }}>📄 PDF</span>}
+                          {pdfControls(req)}
                         </div>
                         <p style={{ margin:"2px 0 0", fontSize:11, color:"#aaa" }}>{fmt(req.days)} day{req.days!==1?"s":""}{req.halfDayNote?` (${req.halfDayNote})`:""} · {req.from!==req.to?`${fd(req.from)} – ${fd(req.to)}`:fd(req.from)}</p>
                       </div>
@@ -768,7 +825,8 @@ export default function Dashboard() {
                   🗂 <b>Terminated</b>{detailEmp.endDate?` on ${fdUTC(detailEmp.endDate, true)}`:""}. History is kept for reporting.
                 </div>
               )}
-              <p style={{ margin:"0 0 8px", fontSize:11, color:"#aaa" }}>Balances for {CUR_YEAR}</p>
+              {notice && <div style={{ padding:"9px 12px", background:"#FFF8E7", border:"1px solid #f0d98a", borderRadius:9, color:"#8a5a00", fontSize:12, marginBottom:12, display:"flex", justifyContent:"space-between", gap:10 }}><span>⚠️ {notice}</span><button onClick={()=>setNotice("")} style={{ background:"none", border:"none", cursor:"pointer", color:"#8a5a00" }}>✕</button></div>}
+              <p style={{ margin:"0 0 8px", fontSize:11, color:"#aaa" }}>Balances for {CUR_YEAR} · click a type to see dates{requests.some(r=>r.employeeId===detailEmp.id&&r.hasPdf)?" and signed PDFs":""}</p>
               {BUCKETS.map(b => {
                 const { used, total } = bucketNums(detailEmp, b.key, requests);
                 const v = b.key==="vacation" ? vacSummary(detailEmp, requests) : null;
@@ -824,9 +882,11 @@ export default function Dashboard() {
                                 <div style={{ display:"flex", alignItems:"center", gap:8 }}>
                                   <div style={{ width:6, height:6, borderRadius:"50%", background:b.color, flexShrink:0 }}/>
                                   <span style={{ fontSize:13, fontWeight:500, color:"#333" }}>{r.from===r.to?fd(r.from):`${fd(r.from)} – ${fd(r.to)}`}</span>
-                                  {r.source==="pdf" && <span style={{ fontSize:10, fontWeight:700, color:"#B76E00", background:"#FFF8E7", padding:"1px 5px", borderRadius:4 }}>PDF</span>}
                                 </div>
-                                <span style={{ fontSize:12, fontWeight:600, color:b.color }}>{fmt(r.days)} day{r.days!==1?"s":""}</span>
+                                <div style={{ display:"flex", alignItems:"center", gap:8 }}>
+                                  {pdfControls(r)}
+                                  <span style={{ fontSize:12, fontWeight:600, color:b.color, whiteSpace:"nowrap" }}>{fmt(r.days)} day{r.days!==1?"s":""}</span>
+                                </div>
                               </div>
                             ))}
                             <div style={{ marginTop:8, paddingTop:8, borderTop:`1px solid ${b.light}`, display:"flex", justifyContent:"space-between" }}>
