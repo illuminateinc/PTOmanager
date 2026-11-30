@@ -24,6 +24,7 @@ app.use('/api/requests',  require('./routes/requests'));
 app.use('/api/balances',  require('./routes/balances'));
 app.use('/api/bonus',     require('./routes/bonus'));
 app.use('/api/pdf',       require('./routes/pdf'));
+app.use('/api/rollover',  require('./routes/rollover'));
 
 app.use((err, _req, res, _next) => {
   console.error(err);

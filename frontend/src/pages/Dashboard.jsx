@@ -58,12 +58,38 @@ const todayISO    = () => new Date().toISOString().slice(0,10);
 const vacEligible = e => !e.startDate || vacDate(e)   <= todayISO();
 const othEligible = e => !e.startDate || otherDate(e) <= todayISO();
 
-const usedDays = (empId, bucket, reqs) =>
-  reqs.filter(r=>r.employeeId===empId&&r.bucket===bucket&&r.status==="approved")
-      .reduce((s,r)=>s+r.days, 0);
+// Balances are per calendar year, so only this year's requests count against them.
+const CUR_YEAR    = new Date().getFullYear();
+const inCurYear   = r => (r.from||"").startsWith(String(CUR_YEAR));
+const approvedIn  = (empId, bucket, reqs) => reqs.filter(r=>r.employeeId===empId&&r.bucket===bucket&&r.status==="approved"&&inCurYear(r));
+const usedDays    = (empId, bucket, reqs) => approvedIn(empId,bucket,reqs).reduce((s,r)=>s+r.days, 0);
 
-const accrualPaused = (empId, emp, reqs) =>
-  (emp[emp.vacation ? "vacation" : "vacation"]?.total - usedDays(empId,"vacation",reqs)) >= POLICY.vacationAccrualCapDays;
+// Vacation this year = regular allotment + days rolled over from last year.
+// Rolled-over days (max 5) must be used by March 31; whatever is left then is forfeited.
+// Leave taken Jan 1 – Mar 31 uses the rolled-over days first.
+function vacSummary(emp, reqs) {
+  const regular  = emp.vacation?.total || 0;
+  const carry    = emp.carryover?.total || 0;
+  const deadline = emp.carryover?.deadline || `${CUR_YEAR}-03-31`;
+  const mine     = approvedIn(emp.id, "vacation", reqs);
+  const used     = mine.reduce((s,r)=>s+r.days, 0);
+  const usedByDl = mine.filter(r=>r.from<=deadline).reduce((s,r)=>s+r.days, 0);
+  const carryUsed = Math.min(carry, usedByDl);
+  const expired   = todayISO() > deadline;
+  const carryLeft      = expired ? 0 : carry - carryUsed;
+  const carryForfeited = expired ? carry - carryUsed : 0;
+  const total     = regular + carryUsed + carryLeft;
+  return { regular, carry, deadline, carryUsed, carryLeft, carryForfeited, expired, used, total, remaining: total - used,
+           regularRemaining: regular - (used - carryUsed) };
+}
+// Total / used for any bucket (vacation includes rolled-over days)
+const bucketNums = (emp, key, reqs) => {
+  if (key==="vacation") { const v=vacSummary(emp,reqs); return { total:v.total, used:v.used }; }
+  return { total: emp[key]?.total || 0, used: usedDays(emp.id, key, reqs) };
+};
+
+// The 15-day accrual cap applies to the regular balance, not rolled-over days
+const accrualPaused = (empId, emp, reqs) => vacSummary(emp, reqs).regularRemaining >= POLICY.vacationAccrualCapDays;
 
 const IS = { width:"100%",padding:"9px 13px",borderRadius:9,border:"1px solid #DDD9D0",fontSize:13,fontFamily:"inherit",outline:"none",boxSizing:"border-box",background:"#f5fbfc" };
 const LS = { display:"block",fontSize:11,fontWeight:600,color:"#888",marginBottom:5,textTransform:"uppercase",letterSpacing:"0.06em" };
@@ -97,10 +123,14 @@ export default function Dashboard() {
   const [expandedBucket, setExpandedBucket] = useState(null);
   const [editEmp,      setEditEmp]      = useState(null);
   const [editForm,     setEditForm]     = useState(null);
-  const [showFormer,    setShowFormer]   = useState(false);
   const [reqError,      setReqError]     = useState("");
   const [notice,        setNotice]       = useState("");
   const [confirmLeave,  setConfirmLeave] = useState(false);
+  const [termDate,      setTermDate]     = useState("");
+  const [rollYear,      setRollYear]     = useState(CUR_YEAR - 1);
+  const [rollPreview,   setRollPreview]  = useState(null);
+  const [rollError,     setRollError]    = useState("");
+  const [rollDone,      setRollDone]     = useState("");
   const fileRef    = useRef();
   const pdfDropRef = useRef();
 
@@ -119,9 +149,12 @@ export default function Dashboard() {
       .finally(() => setDataLoading(false));
   }, []);
 
-  // Former employees stay in the data (history) but are hidden unless an admin turns the toggle on
-  const visEmps = useMemo(() => employees.filter(e => e.active!==false || (isAdmin && showFormer)), [employees, showFormer, isAdmin]);
-  const visReqs = useMemo(() => requests.filter(r => r.employeeActive!==false || (isAdmin && showFormer)), [requests, showFormer, isAdmin]);
+  // Terminated employees keep all their history but live in their own list (admin only),
+  // out of the active employee list, requests and totals.
+  const visEmps  = useMemo(() => employees.filter(e => e.active!==false), [employees]);
+  const visReqs  = useMemo(() => requests.filter(r => r.employeeActive!==false), [requests]);
+  const termEmps = useMemo(() => isAdmin ? employees.filter(e => e.active===false)
+      .sort((a,b) => (b.endDate||"").localeCompare(a.endDate||"")) : [], [employees, isAdmin]);
 
   // ─── Stats ──────────────────────────────────────────────────────────────────
   const stats = useMemo(() => {
@@ -140,6 +173,10 @@ export default function Dashboard() {
     (roleF==="All" || e.role===roleF) &&
     (e.name.toLowerCase().includes(search.toLowerCase()) || (e.department||"").toLowerCase().includes(search.toLowerCase()))
   ), [visEmps, teamF, roleF, search]);
+
+  const filtTerm = useMemo(() => termEmps.filter(e =>
+    e.name.toLowerCase().includes(search.toLowerCase()) || (e.department||"").toLowerCase().includes(search.toLowerCase())
+  ), [termEmps, search]);
 
   const filtReqs = useMemo(() => visReqs.filter(r =>
     (statusF==="all" || r.status===statusF) &&
@@ -178,10 +215,10 @@ export default function Dashboard() {
     finally { setSaving(false); }
   }
 
-  async function setEmpStatus(emp, active) {
+  async function setEmpStatus(emp, active, endDate) {
     setSaving(true);
     try {
-      const res = await client.patch(`/employees/${emp.id}/status`, { active });
+      const res = await client.patch(`/employees/${emp.id}/status`, active ? { active } : { active, endDate: endDate || todayISO() });
       setEmployees(prev => prev.map(e => e.id === emp.id ? res.data : e));
       if (detailEmp?.id === emp.id) setDetailEmp(res.data);
       closeModal();
@@ -210,6 +247,68 @@ export default function Dashboard() {
       setDetailEmp(prev => prev ? update(prev) : prev);
       setBonusInput("");
     } catch(err) { console.error(err); }
+  }
+
+  // ─── Excel download ─────────────────────────────────────────────────────────
+  // Everything the signed-in person can see: active employees with this year's
+  // balances, terminated employees (admins), and all requests.
+  function downloadExcel() {
+    const mgrName = id => employees.find(e=>e.id===id)?.name || "";
+    const balCols = (e) => {
+      const v = vacSummary(e, requests);
+      const row = {
+        "Vacation Allotted": v.regular,
+        [`Rolled Over from ${CUR_YEAR-1}`]: v.carry,
+        "Rolled Over Left (use by Mar 31)": v.carryLeft,
+        "Rolled Over Forfeited": v.carryForfeited,
+        "Vacation Used": v.used,
+        "Vacation Remaining": +v.remaining.toFixed(1),
+      };
+      for (const b of BUCKETS.filter(b=>b.key!=="vacation")) {
+        const total = e[b.key]?.total || 0, used = usedDays(e.id, b.key, requests);
+        row[`${b.label} Allotted`] = total; row[`${b.label} Used`] = used; row[`${b.label} Remaining`] = +(total-used).toFixed(1);
+      }
+      return row;
+    };
+    const person = e => ({ "Name": e.name, "Email": e.email, "Team": e.department || "", "Role": e.role, "Manager": mgrName(e.managerId),
+                           "Hire Date": e.startDate || "", "Accrual Rate (hrs/period)": e.accrualRate });
+    const sheet = (rows, empty) => {
+      const ws = XLSX.utils.json_to_sheet(rows.length ? rows : [{ "": empty }]);
+      const keys = Object.keys(rows[0] || { "": empty });
+      ws["!cols"] = keys.map(k => ({ wch: Math.min(40, Math.max(k.length, ...rows.map(r => String(r[k] ?? "").length)) + 2) }));
+      return ws;
+    };
+
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, sheet(visEmps.map(e => ({ ...person(e), ...balCols(e) })), "No active employees"), `Active ${CUR_YEAR}`);
+    if (isAdmin) {
+      XLSX.utils.book_append_sheet(wb, sheet(termEmps.map(e => ({ ...person(e), "Termination Date": e.endDate || "", ...balCols(e) })), "No terminated employees"), "Terminated");
+    }
+    const reqRows = [...requests].sort((a,b)=>b.from.localeCompare(a.from)).map(r => ({
+      "Employee": r.employeeName, "Employee Status": r.employeeActive===false ? "Terminated" : "Active",
+      "Leave Type": bk(r.bucket).label, "From": r.from, "To": r.to, "Days": r.days, "Half Day": r.halfDayNote || "",
+      "Status": r.status, "Note": r.note || "", "Source": r.source || "", "Submitted": r.createdAt ? String(r.createdAt).slice(0,10) : "",
+    }));
+    XLSX.utils.book_append_sheet(wb, sheet(reqRows, "No requests"), "Requests");
+    XLSX.writeFile(wb, `Illuminate-PTO-${todayISO()}.xlsx`);
+  }
+
+  // ─── Year-end rollover (admin) ──────────────────────────────────────────────
+  async function previewRollover() {
+    setRollError(""); setRollDone(""); setRollPreview(null); setSaving(true);
+    try { setRollPreview((await client.get('/rollover/preview', { params:{ fromYear: rollYear } })).data); }
+    catch(err) { setRollError(err.response?.data?.error || err.message); }
+    finally { setSaving(false); }
+  }
+  async function applyRollover() {
+    setRollError(""); setSaving(true);
+    try {
+      const res = await client.post('/rollover', { fromYear: rollYear });
+      setRollDone(`Saved rollover for ${res.data.employees} employees into ${res.data.toYear}.`);
+      const emps = (await client.get('/employees', { params:{ includeFormer:true } })).data;
+      setEmployees(emps);
+    } catch(err) { setRollError(err.response?.data?.error || err.message); }
+    finally { setSaving(false); }
   }
 
   // ─── XLSX import ────────────────────────────────────────────────────────────
@@ -282,7 +381,7 @@ export default function Dashboard() {
     finally { setSaving(false); }
   }
 
-  const closeModal = () => { setModal(null); setImportRows([]); setImportErr(""); setPdfResult(null); setPdfError(""); setPdfParsing(false); setExpandedBucket(null); setBonusInput(""); setEditEmp(null); setEditForm(null); setReqError(""); setConfirmLeave(false); };
+  const closeModal = () => { setModal(null); setImportRows([]); setImportErr(""); setPdfResult(null); setPdfError(""); setPdfParsing(false); setExpandedBucket(null); setBonusInput(""); setEditEmp(null); setEditForm(null); setReqError(""); setConfirmLeave(false); setTermDate(""); setRollPreview(null); setRollError(""); setRollDone(""); };
 
   function openEdit(e, emp) {
     e.stopPropagation();
@@ -343,6 +442,8 @@ export default function Dashboard() {
           <span style={{ color:"rgba(255,255,255,0.4)", fontSize:11, padding:"2px 7px", background:"rgba(255,255,255,0.1)", borderRadius:5, textTransform:"capitalize" }}>{user?.role}</span>
           <button onClick={() => { setPdfResult(null); setPdfError(""); setPdfParsing(false); setModal("pdf"); }} style={{ padding:"7px 13px", background:"rgba(0,156,189,0.1)", border:"1px solid rgba(0,156,189,0.5)", color:"#ffd000", borderRadius:8, cursor:"pointer", fontSize:12, fontWeight:600, fontFamily:"inherit" }}>📄 Import PDF</button>
           <button onClick={() => setModal("policy")} style={{ padding:"7px 13px", background:"rgba(255,255,255,0.15)", border:"1px solid rgba(255,255,255,0.3)", color:"#fff", borderRadius:8, cursor:"pointer", fontSize:12, fontFamily:"inherit", fontWeight:500 }}>📋 Policy</button>
+          <button onClick={downloadExcel} title="Download employees, balances and requests as an Excel file" style={{ padding:"7px 13px", background:"rgba(255,255,255,0.15)", border:"1px solid rgba(255,255,255,0.3)", color:"#fff", borderRadius:8, cursor:"pointer", fontSize:12, fontFamily:"inherit", fontWeight:500 }}>⬇ Excel</button>
+          {isAdmin && <button onClick={() => { setRollYear(CUR_YEAR-1); setModal("rollover"); }} title="Year-end vacation rollover" style={{ padding:"7px 13px", background:"rgba(255,255,255,0.15)", border:"1px solid rgba(255,255,255,0.3)", color:"#fff", borderRadius:8, cursor:"pointer", fontSize:12, fontFamily:"inherit", fontWeight:500 }}>🔁 Rollover</button>}
           {isAdmin && <button onClick={() => setModal("import")} style={{ padding:"7px 13px", background:"rgba(255,255,255,0.15)", border:"1px solid rgba(255,255,255,0.3)", color:"#fff", borderRadius:8, cursor:"pointer", fontSize:12, fontFamily:"inherit", fontWeight:500 }}>📥 Bulk Import</button>}
           {isAdmin && <button onClick={() => setModal("addEmp")} style={{ padding:"7px 13px", background:"rgba(255,255,255,0.15)", border:"1px solid rgba(255,255,255,0.3)", color:"#fff", borderRadius:8, cursor:"pointer", fontSize:12, fontFamily:"inherit", fontWeight:500 }}>+ Employee</button>}
           <button onClick={() => setModal("request")} style={{ padding:"7px 13px", background:"#ffd000", border:"none", color:"#111111", borderRadius:8, cursor:"pointer", fontSize:12, fontWeight:700, fontFamily:"inherit" }}>+ New Request</button>
@@ -370,8 +471,8 @@ export default function Dashboard() {
         {/* BUCKET SUMMARY */}
         <div style={{ display:"grid", gridTemplateColumns:"repeat(4,1fr)", gap:14, marginBottom:20 }}>
           {BUCKETS.map(b => {
-            const tu = visEmps.reduce((s,e) => s+usedDays(e.id,b.key,requests), 0);
-            const ta = visEmps.reduce((s,e) => s+(e[b.key]?.total||0), 0);
+            const tu = visEmps.reduce((s,e) => s+bucketNums(e,b.key,requests).used, 0);
+            const ta = visEmps.reduce((s,e) => s+bucketNums(e,b.key,requests).total, 0);
             const pct = ta ? Math.round(tu/ta*100) : 0;
             return (
               <div key={b.key} style={{ background:b.bg, borderRadius:14, padding:"14px 18px", border:`1px solid ${b.light}` }}>
@@ -388,7 +489,7 @@ export default function Dashboard() {
 
         {/* TABS */}
         <div style={{ display:"flex", gap:4, marginBottom:14, background:"#d8eef3", borderRadius:10, padding:4, width:"fit-content" }}>
-          {[["employees","👥 Employees"],["requests",`📋 Requests${stats.pending>0?` (${stats.pending})`:""}`]].map(([t,l])=>(
+          {[["employees","👥 Employees"],["requests",`📋 Requests${stats.pending>0?` (${stats.pending})`:""}`],...(isAdmin?[["terminated",`🗂 Terminated (${termEmps.length})`]]:[])].map(([t,l])=>(
             <button key={t} onClick={()=>setTab(t)} style={{ padding:"8px 20px", borderRadius:7, border:"none", cursor:"pointer", fontSize:13, fontWeight:600, fontFamily:"inherit", background:tab===t?"#009cbd":"transparent", color:tab===t?"#fff":"#555", boxShadow:tab===t?"0 1px 4px rgba(0,0,0,0.1)":"none", transition:"all 0.15s" }}>{l}</button>
           ))}
         </div>
@@ -406,9 +507,10 @@ export default function Dashboard() {
                 {TEAMS.map(d=><button key={d} onClick={()=>setTeamF(d)} style={{ padding:"6px 11px", borderRadius:7, border:"1px solid", fontSize:11, fontWeight:500, cursor:"pointer", fontFamily:"inherit", background:teamF===d?"#009cbd":"#fff", color:teamF===d?"#fff":"#666", borderColor:teamF===d?"#009cbd":"#b8dde5" }}>{d}</button>)}
               </div>
               <span style={{ color:"#ddd" }}>|</span>
-              {isAdmin && <label style={{ display:"flex", alignItems:"center", gap:5, fontSize:11, color:"#666", cursor:"pointer" }}><input type="checkbox" checked={showFormer} onChange={e=>setShowFormer(e.target.checked)}/>Show former employees</label>}
               {ROLES_F.map(r=><button key={r} onClick={()=>setRoleF(r)} style={{ padding:"6px 11px", borderRadius:7, border:"1px solid", fontSize:11, fontWeight:500, cursor:"pointer", fontFamily:"inherit", background:roleF===r?"#009cbd":"#fff", color:roleF===r?"#fff":"#666", borderColor:roleF===r?"#009cbd":"#b8dde5", textTransform:"capitalize" }}>{r}</button>)}
             </>
+          ) : tab==="terminated" ? (
+            <span style={{ fontSize:12, color:"#888" }}>People who have left Illuminate. Their history is kept; they can't sign in and don't count in totals.</span>
           ) : (
             <div style={{ display:"flex", gap:5, flexWrap:"wrap", alignItems:"center" }}>
               {["all","pending","approved","denied"].map(s=><button key={s} onClick={()=>setStatusF(s)} style={{ padding:"6px 11px", borderRadius:7, border:"1px solid", fontSize:11, fontWeight:500, cursor:"pointer", fontFamily:"inherit", textTransform:"capitalize", background:statusF===s?"#009cbd":"#fff", color:statusF===s?"#fff":"#666", borderColor:statusF===s?"#009cbd":"#b8dde5" }}>{s}</button>)}
@@ -464,12 +566,12 @@ export default function Dashboard() {
                       <span style={{ fontSize:12, fontWeight:600, color:emp.accrualRate>=5?"#009cbd":"#006d82" }}>{emp.accrualRate} hrs/period</span>
                     </td>
                     {BUCKETS.map(b => {
-                      const used  = usedDays(emp.id, b.key, requests);
-                      const total = emp[b.key]?.total || 0;
+                      const { used, total } = bucketNums(emp, b.key, requests);
                       const rem   = +(total-used).toFixed(1), pct = total ? Math.min(used/total,1) : 0;
                       const isNeg = rem<0;
                       const paused    = b.key==="vacation" && accrualPaused(emp.id,emp,requests);
                       const ineligible = b.key==="vacation" ? !vacEligible(emp) : !othEligible(emp);
+                      const v = b.key==="vacation" ? vacSummary(emp, requests) : null;
                       return (
                         <td key={b.key} style={{ padding:"12px 14px" }}>
                           <div style={{ minWidth:110 }}>
@@ -482,6 +584,8 @@ export default function Dashboard() {
                             </div>
                             {paused     && <span style={{ fontSize:9, fontWeight:700, color:"#B76E00", display:"block", marginTop:3 }}>⏸ Accrual paused</span>}
                             {ineligible && <span style={{ fontSize:9, color:"#bbb", display:"block", marginTop:3 }}>Not yet eligible</span>}
+                            {v && v.carryLeft>0      && <span style={{ fontSize:9, fontWeight:700, color:"#006d82", display:"block", marginTop:3 }}>↻ {fmt(v.carryLeft)}d rolled over · use by {fdUTC(v.deadline)}</span>}
+                            {v && v.carryForfeited>0 && <span style={{ fontSize:9, color:"#C0392B", display:"block", marginTop:3 }}>{fmt(v.carryForfeited)}d rollover forfeited</span>}
                           </div>
                         </td>
                       );
@@ -493,6 +597,52 @@ export default function Dashboard() {
             {filtEmps.length===0 && <div style={{ padding:40, textAlign:"center", color:"#ccc" }}>No employees found</div>}
             <div style={{ padding:"10px 16px", background:"#f5fbfc", borderTop:"1px solid #F0EDE8", fontSize:11, color:"#aaa" }}>
               {filtEmps.length} employee{filtEmps.length!==1?"s":""} · Click any row to see full PTO breakdown
+            </div>
+          </div>
+        )}
+
+        {/* TERMINATED (admin) */}
+        {tab==="terminated" && isAdmin && (
+          <div style={{ background:"#fff", borderRadius:16, border:"1px solid #ECEAE5", overflow:"hidden", boxShadow:"0 1px 4px rgba(0,0,0,0.04)" }}>
+            <table style={{ width:"100%", borderCollapse:"collapse" }}>
+              <thead><tr style={{ background:"#f5fbfc", borderBottom:"1px solid #ECEAE5" }}>
+                {["Employee","Team","Hire Date","Termination Date",`Vacation Left (${CUR_YEAR})`,""].map(h=>(
+                  <th key={h} style={{ padding:"11px 14px", textAlign:"left", fontSize:10, fontWeight:700, color:"#aaa", textTransform:"uppercase", letterSpacing:"0.06em" }}>{h}</th>
+                ))}
+              </tr></thead>
+              <tbody>
+                {filtTerm.map((emp,i) => {
+                  const v = vacSummary(emp, requests);
+                  return (
+                    <tr key={emp.id} style={{ borderBottom:i<filtTerm.length-1?"1px solid #F2F0EB":"none", cursor:"pointer" }}
+                      onClick={() => { setDetailEmp(emp); setModal("detail"); setExpandedBucket(null); }}
+                      onMouseEnter={e=>e.currentTarget.style.background="#f5fbfc"}
+                      onMouseLeave={e=>e.currentTarget.style.background="transparent"}>
+                      <td style={{ padding:"12px 14px" }}>
+                        <div style={{ display:"flex", alignItems:"center", gap:10 }}>
+                          <div style={{ width:34, height:34, borderRadius:"50%", background:"#bbb", display:"flex", alignItems:"center", justifyContent:"center", color:"#fff", fontWeight:700, fontSize:11, flexShrink:0 }}>{ini(emp.name)}</div>
+                          <div>
+                            <p style={{ margin:0, fontWeight:600, fontSize:13, color:"#555" }}>{emp.name}</p>
+                            <span style={{ fontSize:10, color:"#aaa" }}>{emp.email}</span>
+                          </div>
+                        </div>
+                      </td>
+                      <td style={{ padding:"12px 14px", fontSize:12, color:"#666" }}>{emp.department||"—"}</td>
+                      <td style={{ padding:"12px 14px", fontSize:12, color:"#666" }}>{emp.startDate?fdUTC(emp.startDate):"—"}</td>
+                      <td style={{ padding:"12px 14px" }}><span style={{ fontSize:11, fontWeight:700, background:"#FEECEC", color:"#C0392B", padding:"3px 8px", borderRadius:5 }}>{emp.endDate?fdUTC(emp.endDate):"—"}</span></td>
+                      <td style={{ padding:"12px 14px", fontSize:12, fontWeight:600, color:v.remaining<0?"#C0392B":"#009cbd" }}>{fmt(+v.remaining.toFixed(1))} days</td>
+                      <td style={{ padding:"12px 14px", textAlign:"right" }}>
+                        <button onClick={e=>{ e.stopPropagation(); setEmpStatus(emp,true); }} disabled={saving}
+                          style={{ border:"1px solid #b8dde5", background:"#fff", color:"#006d82", borderRadius:6, padding:"5px 11px", cursor:"pointer", fontSize:12, fontWeight:600, fontFamily:"inherit" }}>Reactivate</button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            {filtTerm.length===0 && <div style={{ padding:40, textAlign:"center", color:"#ccc" }}>No terminated employees</div>}
+            <div style={{ padding:"10px 16px", background:"#f5fbfc", borderTop:"1px solid #F0EDE8", fontSize:11, color:"#aaa" }}>
+              {filtTerm.length} terminated · To terminate someone, click ✏️ next to their name on the Employees tab
             </div>
           </div>
         )}
@@ -555,7 +705,7 @@ export default function Dashboard() {
               {[
                 { title:"Vacation Accrual", color:"#009cbd", bg:"#E8F5EE", light:"#C8E6D5", items:["Accrues at your personal rate per pay period (semi-monthly: 15th & last day of month, 24 periods/year)","Accrual begins 6 months after hire date","Accrual pauses once balance reaches 15 days — resumes when days are used","Vacation can go negative (borrowing against future accrual)","Cannot be cashed out","Bonus days may be awarded above the cap by management"] },
                 { title:"Half Days", color:"#009cbd", bg:"#E8F5EE", light:"#C8E6D5", items:["Half days (0.5) are allowed for every leave type","Single day: choose morning off or afternoon off","Several days: the first and/or last day can be a half day","Only business days (Mon–Fri) count"] },
-                { title:"Vacation Rollover", color:"#006d82", bg:"#E3EEF7", light:"#B8D4EA", items:["Up to 5 vacation days may roll over to the following year","Rolled-over days expire March 31 — use it or lose it","Unused rollover days after March 31 are forfeited (no cash out)"] },
+                { title:"Vacation Rollover", color:"#006d82", bg:"#E3EEF7", light:"#B8D4EA", items:["Up to 5 unused vacation days roll over to the following year","Rolled-over days must be used by March 31 — use it or lose it","Vacation taken January 1 – March 31 uses rolled-over days first","Rolled-over days left after March 31 are forfeited (no cash out)","A negative balance at year end rolls over as 0"] },
                 { title:"Sick Days",         color:"#006d82", bg:"#E3EEF7", light:"#B8D4EA", items:["5 sick days granted per year, reset to 0 on January 1","Eligible to use after 90 days of employment","Do not roll over — unused days are forfeited at year end","Cannot go negative"] },
                 { title:"Personal Days",     color:"#009cbd", bg:"#F3E8F7", light:"#DDB8EB", items:["2 personal days granted per year, reset to 0 on January 1","Eligible to use after 90 days of employment","Do not roll over — unused days are forfeited at year end","Cannot go negative"] },
                 { title:"Floating Holiday",  color:"#b08a00", bg:"#FAEEE8", light:"#F0C4AE", items:["1 floating holiday granted per year","Employee chooses when to use it","Must be used by December 31 or it is forfeited","Does not roll over, cannot go negative","Eligible to use after 90 days of employment"] },
@@ -613,15 +763,21 @@ export default function Dashboard() {
                   <p style={{ margin:"6px 0 0", fontSize:11, color:"#aaa" }}>Adds to their vacation total above the standard accrual cap.</p>
                 </div>
               )}
+              {detailEmp.active===false && (
+                <div style={{ padding:"10px 13px", background:"#FEECEC", borderRadius:9, border:"1px solid #F5C6C6", marginBottom:14, fontSize:12, color:"#C0392B" }}>
+                  🗂 <b>Terminated</b>{detailEmp.endDate?` on ${fdUTC(detailEmp.endDate, true)}`:""}. History is kept for reporting.
+                </div>
+              )}
+              <p style={{ margin:"0 0 8px", fontSize:11, color:"#aaa" }}>Balances for {CUR_YEAR}</p>
               {BUCKETS.map(b => {
-                const used  = usedDays(detailEmp.id, b.key, requests);
-                const total = detailEmp[b.key]?.total || 0;
+                const { used, total } = bucketNums(detailEmp, b.key, requests);
+                const v = b.key==="vacation" ? vacSummary(detailEmp, requests) : null;
                 const rem   = +(total-used).toFixed(1), pct = total ? Math.min(Math.abs(used/total),1) : 0;
                 const isNeg = rem<0;
                 const isOpen = expandedBucket===b.key;
-                const paused = b.key==="vacation"&&!isNeg&&(total-used)>=POLICY.vacationAccrualCapDays;
+                const paused = b.key==="vacation"&&!isNeg&&accrualPaused(detailEmp.id,detailEmp,requests);
                 const ineligible = b.key==="vacation" ? !vacEligible(detailEmp) : !othEligible(detailEmp);
-                const usedReqs = requests.filter(r=>r.employeeId===detailEmp.id&&r.bucket===b.key&&r.status==="approved").sort((a,c)=>new Date(a.from)-new Date(c.from));
+                const usedReqs = approvedIn(detailEmp.id, b.key, requests).sort((a,c)=>new Date(a.from)-new Date(c.from));
                 return (
                   <div key={b.key} style={{ borderRadius:11, border:`1px solid ${isOpen?b.color:isNeg?"#E74C3C":b.light}`, marginBottom:9, overflow:"hidden", boxShadow:isOpen?`0 4px 16px ${b.color}22`:"none" }}>
                     <div onClick={()=>setExpandedBucket(isOpen?null:b.key)} style={{ padding:"13px 15px", background:isNeg?"#FEECEC":b.bg, cursor:"pointer", userSelect:"none" }}>
@@ -643,9 +799,18 @@ export default function Dashboard() {
                       </div>
                       <div style={{ display:"flex", gap:16, flexWrap:"wrap" }}>
                         <span style={{ fontSize:11, color:isNeg?"#C0392B":b.color }}>Used: <b>{fmt(used)}d</b></span>
-                        <span style={{ fontSize:11, color:isNeg?"#C0392B":b.color }}>Allotted: <b>{fmt(total)}d</b></span>
+                        <span style={{ fontSize:11, color:isNeg?"#C0392B":b.color }}>Allotted: <b>{fmt(v ? v.regular : total)}d</b></span>
+                        {v && v.carry>0 && <span style={{ fontSize:11, color:isNeg?"#C0392B":b.color }}>Rolled over: <b>{fmt(v.carry)}d</b></span>}
                         {usedReqs.length>0 && <span style={{ fontSize:11, color:b.color, opacity:0.7 }}>{usedReqs.length} request{usedReqs.length!==1?"s":""} · click to expand</span>}
                       </div>
+                      {v && v.carry>0 && (
+                        <div style={{ marginTop:8, padding:"7px 10px", background:"rgba(255,255,255,0.7)", borderRadius:7, fontSize:11, color:"#444", lineHeight:1.5 }}>
+                          ↻ <b>{fmt(v.carry)} day{v.carry!==1?"s":""}</b> rolled over from {CUR_YEAR-1}, usable until <b>{fdUTC(v.deadline, true)}</b>.{" "}
+                          {fmt(v.carryUsed)} used{v.expired
+                            ? (v.carryForfeited>0 ? <>, <span style={{ color:"#C0392B", fontWeight:700 }}>{fmt(v.carryForfeited)} forfeited</span>.</> : ".")
+                            : <>, <b>{fmt(v.carryLeft)} left</b> (used first for leave before the deadline).</>}
+                        </div>
+                      )}
                     </div>
                     {isOpen && (
                       <div style={{ background:"#fff", borderTop:`1px solid ${isNeg?"#F5C6C6":b.light}`, padding:"10px 15px" }}>
@@ -837,15 +1002,77 @@ export default function Dashboard() {
               {editEmp && user?.email!==editEmp.email && (
                 <div style={{ marginBottom:14, padding:"10px 12px", background:"#f6f6f6", borderRadius:9, fontSize:12, color:"#555" }}>
                   {editEmp.active===false
-                    ? <>Left Illuminate{editEmp.endDate?` on ${fdUTC(editEmp.endDate)}`:""}. <button onClick={()=>setEmpStatus(editEmp,true)} disabled={saving} style={{ marginLeft:6, border:"1px solid #ccc", background:"#fff", borderRadius:6, padding:"3px 9px", cursor:"pointer", fontSize:12 }}>Reactivate</button></>
+                    ? <>Terminated{editEmp.endDate?` on ${fdUTC(editEmp.endDate)}`:""}. <button onClick={()=>setEmpStatus(editEmp,true)} disabled={saving} style={{ marginLeft:6, border:"1px solid #ccc", background:"#fff", borderRadius:6, padding:"3px 9px", cursor:"pointer", fontSize:12 }}>Reactivate</button></>
                     : confirmLeave
-                      ? <>Mark <b>{editEmp.name}</b> as no longer with Illuminate? They disappear from lists and totals; history is kept. <button onClick={()=>setEmpStatus(editEmp,false)} disabled={saving} style={{ marginLeft:6, border:"none", background:"#C0392B", color:"#fff", borderRadius:6, padding:"3px 9px", cursor:"pointer", fontSize:12 }}>Yes, mark as former</button> <button onClick={()=>setConfirmLeave(false)} style={{ marginLeft:4, border:"1px solid #ccc", background:"#fff", borderRadius:6, padding:"3px 9px", cursor:"pointer", fontSize:12 }}>Cancel</button></>
-                      : <button onClick={()=>setConfirmLeave(true)} style={{ border:"1px solid #ccc", background:"#fff", borderRadius:6, padding:"4px 10px", cursor:"pointer", fontSize:12 }}>Mark as former employee…</button>}
+                      ? <div>
+                          Terminate <b>{editEmp.name}</b>? They move to the <b>Terminated</b> list, can no longer sign in, and drop out of active totals. All history is kept.
+                          <div style={{ display:"flex", alignItems:"center", gap:8, marginTop:8, flexWrap:"wrap" }}>
+                            <label style={{ fontSize:11, fontWeight:600, color:"#888" }}>Termination date</label>
+                            <input type="date" value={termDate||todayISO()} onChange={e=>setTermDate(e.target.value)} style={{ ...IS, width:160, padding:"5px 9px" }}/>
+                            <button onClick={()=>setEmpStatus(editEmp,false,termDate||todayISO())} disabled={saving} style={{ border:"none", background:"#C0392B", color:"#fff", borderRadius:6, padding:"6px 11px", cursor:"pointer", fontSize:12, fontWeight:600 }}>Yes, terminate</button>
+                            <button onClick={()=>{ setConfirmLeave(false); setTermDate(""); }} style={{ border:"1px solid #ccc", background:"#fff", borderRadius:6, padding:"6px 11px", cursor:"pointer", fontSize:12 }}>Cancel</button>
+                          </div>
+                        </div>
+                      : <button onClick={()=>setConfirmLeave(true)} style={{ border:"1px solid #e3b5b0", color:"#C0392B", background:"#fff", borderRadius:6, padding:"4px 10px", cursor:"pointer", fontSize:12 }}>Terminate employee…</button>}
                 </div>
               )}
               <button onClick={submitEditEmp} disabled={saving} style={{ width:"100%", padding:"11px", background:saving?"#b8dde5":"#009cbd", border:"none", borderRadius:10, color:"#fff", fontWeight:700, fontSize:14, cursor:saving?"default":"pointer", fontFamily:"inherit" }}>
                 {saving ? "Saving…" : "Save Changes"}
               </button>
+            </div>
+          )}
+
+          {/* YEAR-END ROLLOVER (admin) */}
+          {modal==="rollover" && isAdmin && (
+            <div style={{ background:"#fff", borderRadius:20, padding:28, width:720, maxHeight:"90vh", overflowY:"auto", boxShadow:"0 20px 60px rgba(0,0,0,0.2)" }}>
+              <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:14 }}>
+                <h2 style={{ margin:0, fontSize:20 }}>🔁 Year-End Vacation Rollover</h2>
+                <button onClick={closeModal} style={{ background:"none", border:"none", fontSize:18, cursor:"pointer", color:"#aaa" }}>✕</button>
+              </div>
+              <div style={{ padding:"10px 13px", background:"#E3EEF7", borderRadius:9, fontSize:12, color:"#244", lineHeight:1.6, marginBottom:14 }}>
+                Each active employee keeps up to <b>5</b> unused vacation days. They are added to next year and must be used by <b>March 31</b>, or they are forfeited.
+                Negative balances roll over as 0. Run this after the year ends and pending requests are decided. Running it again recalculates and replaces the saved numbers.
+              </div>
+              <div style={{ display:"flex", gap:8, alignItems:"center", marginBottom:14 }}>
+                <label style={{ fontSize:12, fontWeight:600, color:"#555" }}>Year that ended</label>
+                <input type="number" value={rollYear} onChange={e=>{ setRollYear(+e.target.value); setRollPreview(null); setRollDone(""); }} style={{ ...IS, width:100 }}/>
+                <span style={{ fontSize:12, color:"#888" }}>→ rolls into {rollYear+1}</span>
+                <button onClick={previewRollover} disabled={saving} style={{ marginLeft:"auto", padding:"8px 16px", background:"#e5f5fa", border:"1px solid #b8dde5", color:"#006d82", borderRadius:9, cursor:"pointer", fontSize:12, fontWeight:600, fontFamily:"inherit" }}>{saving&&!rollPreview?"Loading…":"Preview"}</button>
+              </div>
+              {rollError && <div style={{ padding:"9px 12px", background:"#FEECEC", borderRadius:8, color:"#C0392B", fontSize:12, marginBottom:12 }}>{rollError}</div>}
+              {rollDone  && <div style={{ padding:"9px 12px", background:"#E8F5EE", borderRadius:8, color:"#006d82", fontSize:12, marginBottom:12 }}>✓ {rollDone}</div>}
+              {rollPreview && (
+                <>
+                  {rollPreview.rows.some(r=>r.pending>0) && (
+                    <div style={{ padding:"9px 12px", background:"#FFF8E7", borderRadius:8, color:"#8a5a00", fontSize:12, marginBottom:12 }}>
+                      ⚠ Some people still have <b>pending</b> {rollPreview.fromYear} vacation requests. Only approved days count, so decide those first, then preview again.
+                    </div>
+                  )}
+                  <table style={{ width:"100%", borderCollapse:"collapse", fontSize:12, marginBottom:14 }}>
+                    <thead><tr style={{ background:"#f5fbfc" }}>
+                      {["Employee",`${rollPreview.fromYear} Allotted`,"Rolled In (kept)","Used","Remaining",`Rolls into ${rollPreview.toYear}`,"Pending"].map(h=>(
+                        <th key={h} style={{ padding:"7px 9px", textAlign:"left", fontSize:10, fontWeight:700, color:"#888", textTransform:"uppercase" }}>{h}</th>
+                      ))}
+                    </tr></thead>
+                    <tbody>
+                      {rollPreview.rows.map(r=>(
+                        <tr key={r.id} style={{ borderTop:"1px solid #F2F0EB" }}>
+                          <td style={{ padding:"7px 9px", fontWeight:600 }}>{r.name}</td>
+                          <td style={{ padding:"7px 9px" }}>{fmt(r.regular)}</td>
+                          <td style={{ padding:"7px 9px" }}>{r.carryIn ? `${fmt(r.carryKept)} of ${fmt(r.carryIn)}` : "—"}</td>
+                          <td style={{ padding:"7px 9px" }}>{fmt(r.used)}</td>
+                          <td style={{ padding:"7px 9px", color:r.remaining<0?"#C0392B":"#333" }}>{fmt(+r.remaining.toFixed(1))}</td>
+                          <td style={{ padding:"7px 9px", fontWeight:700, color:"#006d82" }}>{fmt(r.carryOut)}</td>
+                          <td style={{ padding:"7px 9px", color:r.pending?"#B76E00":"#ccc" }}>{r.pending||"—"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  <button onClick={applyRollover} disabled={saving} style={{ width:"100%", padding:"11px", background:saving?"#b8dde5":"#009cbd", border:"none", borderRadius:10, color:"#fff", fontWeight:700, fontSize:14, cursor:saving?"default":"pointer", fontFamily:"inherit" }}>
+                    {saving ? "Saving…" : `Save rollover into ${rollPreview.toYear} (use by ${fdUTC(rollPreview.deadline)})`}
+                  </button>
+                </>
+              )}
             </div>
           )}
 

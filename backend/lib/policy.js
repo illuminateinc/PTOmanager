@@ -8,7 +8,17 @@ const POLICY = {
   otherEligibleDays: 90,          // sick / personal / floating holiday usable after hire + 90 days
   vacationAccrualStartMonths: 6,  // vacation accrual starts hire + 6 months
   defaultAllotment: { sick: 5, personal: 2, floatHoliday: 1 }, // reset to these each Jan 1
+  // Vacation rollover: up to 5 unused days move to the next year and must be used
+  // by March 31 of that year, or they are lost. Stored in pto_balances as bucket
+  // 'vacationCarryover' under the year they are carried INTO.
+  // firstFromYear: the first year-end this runs for (end of 2026 -> into 2027).
+  carryover: { maxDays: 5, deadlineMonth: 3, deadlineDay: 31, firstFromYear: 2026 },
 };
+
+const CARRYOVER_BUCKET = 'vacationCarryover';
+// Last day carried-over days can be used, e.g. 2027 -> '2027-03-31'
+const carryoverDeadline = year =>
+  `${year}-${String(POLICY.carryover.deadlineMonth).padStart(2, '0')}-${String(POLICY.carryover.deadlineDay).padStart(2, '0')}`;
 
 class PolicyError extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }
@@ -91,7 +101,7 @@ function computeDays({ from, to, part, halfFirst, halfLast }) {
 const BUCKET_LABEL = { vacation: 'Vacation', sick: 'Sick', personal: 'Personal', floatHoliday: 'Floating holiday' };
 
 module.exports = {
-  BUCKETS, BUCKET_LABEL, POLICY, PolicyError,
+  BUCKETS, BUCKET_LABEL, POLICY, PolicyError, CARRYOVER_BUCKET, carryoverDeadline,
   parseISO, toISO, isWeekday, businessDays, computeDays,
   addDaysISO, addMonthsISO, otherEligibleDate, vacationStartDate, prettyDate,
 };

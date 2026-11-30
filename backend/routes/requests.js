@@ -53,6 +53,25 @@ async function bucketTotal(userId, bucket, year) {
   return P.POLICY.defaultAllotment[bucket] ?? 0;
 }
 
+// Rolled-over vacation days that count toward a request starting on `fromISO`.
+//   leave on/before March 31 : all of the rolled-over days
+//   leave after March 31     : only what was used (approved or pending) by March 31
+async function carryoverAvailable(userId, year, fromISO) {
+  const carry = await bucketTotal(userId, P.CARRYOVER_BUCKET, year);
+  if (!carry) return 0;
+  const deadline = P.carryoverDeadline(year);
+  if (fromISO <= deadline) return carry;
+  const r = await query(
+    `SELECT COALESCE(SUM(days), 0)::float AS used
+       FROM pto_requests
+      WHERE user_id = $1 AND bucket = 'vacation'
+        AND status IN ('approved', 'pending')
+        AND from_date BETWEEN make_date($2::int, 1, 1) AND $3::date`,
+    [userId, year, deadline]
+  );
+  return Math.min(carry, r.rows[0].used);
+}
+
 // GET /api/requests
 router.get('/', async (req, res, next) => {
   try {
@@ -118,8 +137,12 @@ router.post('/', async (req, res, next) => {
       }
     } else {
       // Vacation may go negative (borrowing). Allowed, but flagged for the approver.
-      const total = await bucketTotal(emp.id, 'vacation', year);
-      const held  = await heldDays(emp.id, 'vacation', year);
+      // Rolled-over days count only for leave taken by March 31; after that, only
+      // the part already used by March 31 counts (the rest is forfeited).
+      const regular = await bucketTotal(emp.id, 'vacation', year);
+      const carry   = await carryoverAvailable(emp.id, year, from);
+      const total   = regular + carry;
+      const held    = await heldDays(emp.id, 'vacation', year);
       if (held + days > total) {
         warning = `This vacation request takes ${emp.name} ${num(held + days - total)} day(s) below zero for ${year}.`;
       }

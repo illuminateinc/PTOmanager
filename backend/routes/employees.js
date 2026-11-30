@@ -2,7 +2,7 @@ const { Router } = require('express');
 const { query } = require('../db/pool');
 const { requireRole } = require('../middleware/rbac');
 const { canActOn } = require('../middleware/currentUser');
-const { otherEligibleDate, vacationStartDate } = require('../lib/policy');
+const { otherEligibleDate, vacationStartDate, parseISO, POLICY } = require('../lib/policy');
 
 const router = Router();
 
@@ -33,7 +33,12 @@ const EMPLOYEE_SELECT = `
     ) AS personal,
     json_build_object(
       'total', COALESCE((SELECT total_days::float FROM pto_balances WHERE user_id = u.id AND bucket = 'floatHoliday' AND year = $1), 0)
-    ) AS "floatHoliday"
+    ) AS "floatHoliday",
+    -- Vacation days rolled over from last year (usable until March 31 of this year)
+    json_build_object(
+      'total', COALESCE((SELECT total_days::float FROM pto_balances WHERE user_id = u.id AND bucket = 'vacationCarryover' AND year = $1), 0),
+      'deadline', TO_CHAR(make_date($1::int, ${POLICY.carryover.deadlineMonth}, ${POLICY.carryover.deadlineDay}), 'YYYY-MM-DD')
+    ) AS carryover
   FROM users u
 `;
 
@@ -132,14 +137,18 @@ router.put('/:id', requireRole('admin'), async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
-// PATCH /api/employees/:id/status  (admin only) — mark someone as having left, or bring them back.
-// Never deletes: all of their requests and balances stay for reporting.
+// PATCH /api/employees/:id/status  (admin only) — terminate someone (moves them to the
+// Terminated list) or reactivate them. Never deletes: all of their requests and
+// balances stay for reporting.  Body: { active: boolean, endDate?: 'YYYY-MM-DD' }
 router.patch('/:id/status', requireRole('admin'), async (req, res, next) => {
   try {
     const { active, endDate } = req.body;
     if (typeof active !== 'boolean') return res.status(400).json({ error: 'active (true/false) is required' });
     if (req.me && String(req.me.id) === String(req.params.id) && active === false) {
-      return res.status(400).json({ error: "You can't deactivate your own account." });
+      return res.status(400).json({ error: "You can't terminate your own account." });
+    }
+    if (!active && endDate && !parseISO(endDate)) {
+      return res.status(400).json({ error: 'Termination date must be a valid date (YYYY-MM-DD).' });
     }
     await query(
       `UPDATE users SET active = $1, end_date = $2 WHERE id = $3`,
