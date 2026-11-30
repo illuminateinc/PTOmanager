@@ -22,7 +22,7 @@ INSERT INTO users (id, name, email, role, department, hire_date, accrual_rate) V
   (16, 'Vrushali Nar',         'vnar@illuminate.net',            'employee', 'eLearning',           '2025-08-01', 3.33),
   (17, 'Mike Miedzianowski',   'mmiedzianowski@illuminate.net',  'employee', 'BDEV',               '2026-04-01', 3.33),
   (18, 'Mason Jones',          'mjones@illuminate.net',          'employee', 'BDEV',               '2026-04-01', 3.33),
-  (20, 'Juan Carlos Pinedo',   'jcpinedo@illuminate.net',        'employee', 'Learning Tech',      NOW()::date,  3.33)
+  (20, 'Juan Carlos Pinedo',   'jcpinedo@illuminate.net',        'employee', 'Learning Tech',      '2006-12-15', 5.00)
 ON CONFLICT (id) DO UPDATE SET
   role       = EXCLUDED.role,
   department = EXCLUDED.department,
@@ -34,13 +34,13 @@ SELECT setval('users_id_seq', (SELECT MAX(id) FROM users));
 -- ── Step 2: Set reporting lines (manager_id) ─────────────────────────────────
 
 -- Reports to Shaun McMahon (id=19)
-UPDATE users SET manager_id = 19 WHERE id IN (1, 2, 5, 6, 9, 11, 14, 17, 18);
+UPDATE users SET manager_id = 19 WHERE id IN (2, 5, 11, 14, 17, 18);
 
 -- Reports to Faridon Dadrass (id=3)
 UPDATE users SET manager_id = 3  WHERE id IN (4, 12, 13, 16, 20);
 
--- Reports to Carly Commiso (id=2)
-UPDATE users SET manager_id = 2  WHERE id IN (7, 15);
+-- Reports to Carly Commiso (id=2): Learning Strategy people, plus the PM team since Nov 2026
+UPDATE users SET manager_id = 2  WHERE id IN (7, 15, 1, 6, 9);
 
 -- Admins have no manager
 UPDATE users SET manager_id = NULL WHERE id IN (3, 19);
@@ -82,7 +82,7 @@ INSERT INTO pto_balances (user_id, bucket, total_days, year) VALUES
   -- Shaun McMahon (id=19)
   (19, 'vacation',     15.0, 2026), (19, 'sick', 5.0, 2026), (19, 'personal', 2.0, 2026), (19, 'floatHoliday', 1.0, 2026),
   -- Juan Carlos (id=20)
-  (20, 'vacation',     10.0, 2026), (20, 'sick', 5.0, 2026), (20, 'personal', 2.0, 2026), (20, 'floatHoliday', 1.0, 2026)
+  (20, 'vacation',     15.0, 2026), (20, 'sick', 5.0, 2026), (20, 'personal', 2.0, 2026), (20, 'floatHoliday', 1.0, 2026)
 ON CONFLICT (user_id, bucket, year) DO NOTHING;
 
 -- ── Step 4: PTO Requests (all approved history) ───────────────────────────────
@@ -107,3 +107,6 @@ INSERT INTO pto_requests (id, user_id, bucket, from_date, to_date, days, status,
 ON CONFLICT (id) DO NOTHING;
 
 SELECT setval('pto_requests_id_seq', (SELECT MAX(id) FROM pto_requests));
+
+-- Left Illuminate (Nov 2026). History is kept. The columns are added by migrate-2026-11.sql;
+-- on a brand-new database run schema, then migrate-2026-11, which also deactivates them.
