@@ -2,6 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
 const { authenticate } = require('./middleware/auth');
+const { loadCurrentUser } = require('./middleware/currentUser');
 
 const app = express();
 
@@ -16,6 +17,7 @@ app.use(express.json({ limit: '20mb' }));
 app.get('/api/health', (_, res) => res.json({ status: 'ok' }));
 
 app.use(authenticate);
+app.use(loadCurrentUser);
 
 app.use('/api/employees', require('./routes/employees'));
 app.use('/api/requests',  require('./routes/requests'));

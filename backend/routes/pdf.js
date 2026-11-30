@@ -37,7 +37,12 @@ router.post('/parse', async (req, res, next) => {
             text: `Parse this PTO request form. Known employees: ${(employeeNames || []).join(', ')}
 
 Return ONLY valid JSON (no markdown):
-{"employeeName":"...","matchedEmployee":"best match from list or null","bucket":"vacation|sick|personal|floatHoliday","from":"YYYY-MM-DD","to":"YYYY-MM-DD","days":N,"note":"...","confidence":"high|medium|low","warnings":[]}
+{"employeeName":"...","matchedEmployee":"best match from list or null","bucket":"vacation|sick|personal|floatHoliday","from":"YYYY-MM-DD","to":"YYYY-MM-DD","days":N,"halfDay":"none|am|pm|first|last|both","note":"...","confidence":"high|medium|low","warnings":[]}
+
+Half days: if the form shows a half day (AM/PM, "half day", "4 hours", or a partial first/last day), set halfDay and reduce days by 0.5 for each half day.
+- single date: halfDay "am" (morning off) or "pm" (afternoon off), days 0.5
+- date range: halfDay "first" (first day half), "last" (last day half) or "both"; otherwise "none"
+Count Monday-Friday only; days may be a multiple of 0.5.
 
 Bucket rules: sick/medical/illness→sick, personal/family→personal, float/comp→floatHoliday, vacation/bereavement/other→vacation`,
           },

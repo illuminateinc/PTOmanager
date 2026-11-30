@@ -1,6 +1,8 @@
 const { Router } = require('express');
 const { query } = require('../db/pool');
 const { requireRole } = require('../middleware/rbac');
+const { canActOn } = require('../middleware/currentUser');
+const P = require('../lib/policy');
 
 const router = Router();
 
@@ -9,10 +11,12 @@ const REQUEST_SELECT = `
     r.id,
     r.user_id            AS "employeeId",
     u.name               AS "employeeName",
+    u.active             AS "employeeActive",
     r.bucket,
     TO_CHAR(r.from_date, 'YYYY-MM-DD') AS "from",
     TO_CHAR(r.to_date,   'YYYY-MM-DD') AS "to",
     r.days::float        AS days,
+    r.half_day_note      AS "halfDayNote",
     r.status,
     COALESCE(r.note, '') AS note,
     r.source,
@@ -22,67 +26,146 @@ const REQUEST_SELECT = `
   JOIN users u ON r.user_id = u.id
 `;
 
+const num = n => (Number.isInteger(n) ? String(n) : n.toFixed(1));
+
+// Days already used or waiting for approval for one person / bucket / year
+async function heldDays(userId, bucket, year, excludeRequestId = null) {
+  const r = await query(
+    `SELECT COALESCE(SUM(days), 0)::float AS held
+       FROM pto_requests
+      WHERE user_id = $1 AND bucket = $2
+        AND status IN ('approved', 'pending')
+        AND EXTRACT(YEAR FROM from_date) = $3
+        AND ($4::int IS NULL OR id <> $4)`,
+    [userId, bucket, year, excludeRequestId]
+  );
+  return r.rows[0].held;
+}
+
+// Balance for a year. Sick / personal / floating holiday reset to their standard
+// amounts every January 1, so a year with no row yet falls back to the default.
+async function bucketTotal(userId, bucket, year) {
+  const r = await query(
+    `SELECT total_days::float AS total FROM pto_balances WHERE user_id=$1 AND bucket=$2 AND year=$3`,
+    [userId, bucket, year]
+  );
+  if (r.rows.length) return r.rows[0].total;
+  return P.POLICY.defaultAllotment[bucket] ?? 0;
+}
+
 // GET /api/requests
 router.get('/', async (req, res, next) => {
   try {
-    let sql = REQUEST_SELECT;
     const params = [];
+    const where = [];
 
-    if (req.user.role === 'employee') {
-      sql += ` WHERE (u.cognito_sub = $1 OR u.email = $1)`;
-      params.push(req.user.cognitoSub || req.user.email);
-    } else if (req.user.role === 'manager') {
-      sql += `
-        WHERE u.cognito_sub = $1 OR u.email = $1
-           OR u.manager_id = (SELECT id FROM users WHERE cognito_sub = $1 OR email = $1 LIMIT 1)
-      `;
-      params.push(req.user.cognitoSub || req.user.email);
+    if (req.user.role === 'admin') {
+      if (req.query.includeFormer !== 'true') where.push('u.active = TRUE');
+    } else {
+      if (!req.me) return res.json([]);
+      params.push(req.me.id);
+      where.push(req.user.role === 'manager' ? `(u.id = $1 OR u.manager_id = $1)` : `u.id = $1`);
+      where.push('u.active = TRUE');
     }
 
-    sql += ` ORDER BY r.from_date DESC, r.id DESC`;
-
+    const sql = REQUEST_SELECT + (where.length ? ` WHERE ${where.join(' AND ')}` : '') + ` ORDER BY r.from_date DESC, r.id DESC`;
     const result = await query(sql, params);
     res.json(result.rows);
   } catch (err) { next(err); }
 });
 
 // POST /api/requests
+// Body: { userId, bucket, from, to, part?, halfFirst?, halfLast?, note?, source? }
+// `days` from the client is ignored; the server works it out.
 router.post('/', async (req, res, next) => {
   try {
-    const { userId, bucket, from, to, days, note, source } = req.body;
+    const { userId, bucket, from, to, part, halfFirst, halfLast, note, source } = req.body;
 
-    // Employees can only submit for themselves
-    if (req.user.role === 'employee') {
-      const me = await query(`SELECT id FROM users WHERE cognito_sub=$1 OR email=$1 LIMIT 1`, [req.user.cognitoSub || req.user.email]);
-      if (!me.rows.length || me.rows[0].id !== parseInt(userId)) {
-        return res.status(403).json({ error: 'Can only submit requests for yourself' });
+    const target = await query(
+      `SELECT id, name, active, manager_id, TO_CHAR(hire_date,'YYYY-MM-DD') AS hire FROM users WHERE id = $1`,
+      [parseInt(userId)]
+    );
+    if (!target.rows.length) return res.status(404).json({ error: 'Employee not found' });
+    const emp = target.rows[0];
+
+    if (!canActOn(req, emp)) {
+      return res.status(403).json({ error: req.user.role === 'employee'
+        ? 'Can only submit requests for yourself'
+        : 'You can only submit requests for yourself and your direct reports' });
+    }
+    if (!emp.active) return res.status(400).json({ error: `${emp.name} is no longer an active employee.` });
+    if (!P.BUCKETS.includes(bucket)) return res.status(400).json({ error: 'Unknown leave type' });
+
+    const { days, halfNote } = P.computeDays({ from, to, part, halfFirst: !!halfFirst, halfLast: !!halfLast });
+    const year = parseInt(from.slice(0, 4));
+    const label = P.BUCKET_LABEL[bucket];
+    let warning = null;
+
+    if (bucket !== 'vacation') {
+      // Eligible only after hire + 90 days. Compared with the date of the leave, not today.
+      if (emp.hire) {
+        const ok = P.otherEligibleDate(emp.hire);
+        if (from < ok) {
+          return res.status(400).json({ error: `${emp.name} can't use ${label.toLowerCase()} days until ${P.prettyDate(ok)} (90 days after the start date).` });
+        }
+      }
+      // Can't go negative
+      const total = await bucketTotal(emp.id, bucket, year);
+      const held  = await heldDays(emp.id, bucket, year);
+      if (held + days > total) {
+        const left = Math.max(0, total - held);
+        return res.status(400).json({ error: `Not enough ${label.toLowerCase()} days for ${year}: ${num(left)} left (${num(held)} of ${num(total)} used or pending), and this request is ${num(days)}.` });
+      }
+    } else {
+      // Vacation may go negative (borrowing). Allowed, but flagged for the approver.
+      const total = await bucketTotal(emp.id, 'vacation', year);
+      const held  = await heldDays(emp.id, 'vacation', year);
+      if (held + days > total) {
+        warning = `This vacation request takes ${emp.name} ${num(held + days - total)} day(s) below zero for ${year}.`;
       }
     }
 
     const result = await query(
-      `INSERT INTO pto_requests (user_id, bucket, from_date, to_date, days, note, source)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
+      `INSERT INTO pto_requests (user_id, bucket, from_date, to_date, days, half_day_note, note, source)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        RETURNING id`,
-      [userId, bucket, from, to, days, note || '', source || 'manual']
+      [emp.id, bucket, from, to, days, halfNote, note || '', source === 'pdf' ? 'pdf' : 'manual']
     );
-    const id = result.rows[0].id;
-    const full = await query(REQUEST_SELECT + ` WHERE r.id = $1`, [id]);
-    res.status(201).json(full.rows[0]);
-  } catch (err) { next(err); }
+    const full = await query(REQUEST_SELECT + ` WHERE r.id = $1`, [result.rows[0].id]);
+    res.status(201).json({ ...full.rows[0], warning });
+  } catch (err) {
+    if (err instanceof P.PolicyError) return res.status(err.status).json({ error: err.message });
+    next(err);
+  }
 });
+
+// Load the request plus the owner, and check the signed-in person may decide on it
+async function loadForDecision(req, res) {
+  const r = await query(
+    `SELECT r.id, r.user_id, u.manager_id, u.active
+       FROM pto_requests r JOIN users u ON u.id = r.user_id WHERE r.id = $1`,
+    [req.params.id]
+  );
+  if (!r.rows.length) { res.status(404).json({ error: 'Request not found' }); return null; }
+  const row = r.rows[0];
+  if (!canActOn(req, { id: row.user_id, manager_id: row.manager_id })) {
+    res.status(403).json({ error: 'You can only decide requests for your direct reports' });
+    return null;
+  }
+  return row;
+}
 
 // PUT /api/requests/:id/approve  (manager/admin)
 router.put('/:id/approve', requireRole('manager', 'admin'), async (req, res, next) => {
   try {
-    const approver = await query(
-      `SELECT id FROM users WHERE cognito_sub=$1 OR email=$1 LIMIT 1`,
-      [req.user.cognitoSub || req.user.email]
-    );
-    const approverId = approver.rows[0]?.id || null;
-
+    const row = await loadForDecision(req, res);
+    if (!row) return;
+    if (req.me && row.user_id === req.me.id) {
+      return res.status(403).json({ error: "You can't approve your own request. Another admin or your manager needs to approve it." });
+    }
     await query(
       `UPDATE pto_requests SET status='approved', approved_by=$1, updated_at=NOW() WHERE id=$2`,
-      [approverId, req.params.id]
+      [req.me?.id || null, req.params.id]
     );
     const full = await query(REQUEST_SELECT + ` WHERE r.id = $1`, [req.params.id]);
     res.json(full.rows[0]);
@@ -92,9 +175,11 @@ router.put('/:id/approve', requireRole('manager', 'admin'), async (req, res, nex
 // PUT /api/requests/:id/deny  (manager/admin)
 router.put('/:id/deny', requireRole('manager', 'admin'), async (req, res, next) => {
   try {
+    const row = await loadForDecision(req, res);
+    if (!row) return;
     await query(
-      `UPDATE pto_requests SET status='denied', updated_at=NOW() WHERE id=$1`,
-      [req.params.id]
+      `UPDATE pto_requests SET status='denied', approved_by=$1, updated_at=NOW() WHERE id=$2`,
+      [req.me?.id || null, req.params.id]
     );
     const full = await query(REQUEST_SELECT + ` WHERE r.id = $1`, [req.params.id]);
     res.json(full.rows[0]);

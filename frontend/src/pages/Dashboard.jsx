@@ -11,7 +11,7 @@ const BUCKETS = [
   { key:"floatHoliday", label:"Floating Holiday", color:"#333333", bg:"#f0f0f0", light:"#d0d0d0" },
 ];
 
-const TEAMS   = ["All","Project Management","Learning Strategy","Learning Tech","BDEV","Graphic Design","MR","eLearning"];
+const TEAMS   = ["All","Project Management","Learning Strategy","Learning Tech","BDEV","Graphic Design","MR","eLearning","Unassigned"];
 const ROLES_F = ["All","manager","employee"];
 
 const STATUS_META = {
@@ -25,6 +25,7 @@ const POLICY = {
   otherEligibleDays:      90,
   vacationAccrualCapDays: 15,
   payPeriodsPerYear:      24,
+  halfDaysAllowed:        true,
 };
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -41,10 +42,21 @@ function dbw(from, to) {
   return Math.max(1, count);
 }
 
+// Same rules as the server (backend/lib/policy.js). The server decides; this is the live preview.
+function calcDays(from, to, o={}) {
+  if(!from||!to||to<from) return 0;
+  if(from===to) return (o.part&&o.part!=="full") ? 0.5 : dbw(from,to);
+  return Math.max(0.5, dbw(from,to) - (o.halfFirst?0.5:0) - (o.halfLast?0.5:0));
+}
+const fdUTC = (s, long) => new Date(s+"T00:00:00Z").toLocaleDateString("en-US",{month:long?"long":"short",day:"numeric",year:"numeric",timeZone:"UTC"});
+// Prefer the dates the server computed; same rule locally as a fallback.
+const otherDate = e => e.otherEligibleDate || new Date(new Date(e.startDate+"T00:00:00Z").getTime()+POLICY.otherEligibleDays*86400000).toISOString().slice(0,10);
+const vacDate   = e => { if(e.vacationStartDate) return e.vacationStartDate; const d=new Date(e.startDate+"T00:00:00Z"); d.setUTCMonth(d.getUTCMonth()+POLICY.vacationAccrualStartMo); return d.toISOString().slice(0,10); };
+const pdfHalfFlags = r => { const h=r.halfDay, single=r.from===r.to; return { part: single ? ((h==="am"||h==="pm")?h:(r.days===0.5?"am":"full")) : "full", halfFirst: !single&&(h==="first"||h==="both"), halfLast: !single&&(h==="last"||h==="both") }; };
 const daysSince   = s => Math.floor((new Date()-new Date(s+"T00:00:00"))/86400000);
-const monthsSince = s => { const d=new Date(s),n=new Date(); return (n.getFullYear()-d.getFullYear())*12+(n.getMonth()-d.getMonth()); };
-const vacEligible = e => monthsSince(e.startDate) >= POLICY.vacationAccrualStartMo;
-const othEligible = e => daysSince(e.startDate)   >= POLICY.otherEligibleDays;
+const todayISO    = () => new Date().toISOString().slice(0,10);
+const vacEligible = e => !e.startDate || vacDate(e)   <= todayISO();
+const othEligible = e => !e.startDate || otherDate(e) <= todayISO();
 
 const usedDays = (empId, bucket, reqs) =>
   reqs.filter(r=>r.employeeId===empId&&r.bucket===bucket&&r.status==="approved")
@@ -85,17 +97,21 @@ export default function Dashboard() {
   const [expandedBucket, setExpandedBucket] = useState(null);
   const [editEmp,      setEditEmp]      = useState(null);
   const [editForm,     setEditForm]     = useState(null);
+  const [showFormer,    setShowFormer]   = useState(false);
+  const [reqError,      setReqError]     = useState("");
+  const [notice,        setNotice]       = useState("");
+  const [confirmLeave,  setConfirmLeave] = useState(false);
   const fileRef    = useRef();
   const pdfDropRef = useRef();
 
-  const [nReq, setNReq] = useState({ employeeId:"", bucket:"vacation", from:"", to:"", note:"" });
+  const [nReq, setNReq] = useState({ employeeId:"", bucket:"vacation", from:"", to:"", note:"", part:"full", halfFirst:false, halfLast:false });
   const [nEmp, setNEmp] = useState({ name:"", role:"employee", department:"Project Management", startDate:"", accrualRate:3.33, email:"", ...mkB() });
 
   // ─── Data loading ───────────────────────────────────────────────────────────
   useEffect(() => {
     Promise.all([
-      client.get('/employees').then(r => r.data),
-      client.get('/requests').then(r => r.data),
+      client.get('/employees', { params:{ includeFormer:true } }).then(r => r.data),
+      client.get('/requests',  { params:{ includeFormer:true } }).then(r => r.data),
     ]).then(([emps, reqs]) => {
       setEmployees(emps);
       setRequests(reqs);
@@ -103,29 +119,33 @@ export default function Dashboard() {
       .finally(() => setDataLoading(false));
   }, []);
 
+  // Former employees stay in the data (history) but are hidden unless an admin turns the toggle on
+  const visEmps = useMemo(() => employees.filter(e => e.active!==false || (isAdmin && showFormer)), [employees, showFormer, isAdmin]);
+  const visReqs = useMemo(() => requests.filter(r => r.employeeActive!==false || (isAdmin && showFormer)), [requests, showFormer, isAdmin]);
+
   // ─── Stats ──────────────────────────────────────────────────────────────────
   const stats = useMemo(() => {
     const today = new Date().toISOString().split("T")[0];
     return {
-      total:    employees.length,
-      pending:  requests.filter(r=>r.status==="pending").length,
-      onLeave:  requests.filter(r=>r.status==="approved"&&r.from<=today&&r.to>=today).length,
-      appMonth: requests.filter(r=>{ const m=new Date().getMonth(); return r.status==="approved"&&new Date(r.from).getMonth()===m; }).length,
+      total:    visEmps.filter(e=>e.active!==false).length,
+      pending:  visReqs.filter(r=>r.status==="pending").length,
+      onLeave:  visReqs.filter(r=>r.status==="approved"&&r.from<=today&&r.to>=today).length,
+      appMonth: visReqs.filter(r=>{ const m=new Date().getMonth(); return r.status==="approved"&&new Date(r.from).getMonth()===m; }).length,
     };
-  }, [employees, requests]);
+  }, [visEmps, visReqs]);
 
   // ─── Filtered lists ─────────────────────────────────────────────────────────
-  const filtEmps = useMemo(() => employees.filter(e =>
+  const filtEmps = useMemo(() => visEmps.filter(e =>
     (teamF==="All" || e.department===teamF) &&
     (roleF==="All" || e.role===roleF) &&
     (e.name.toLowerCase().includes(search.toLowerCase()) || (e.department||"").toLowerCase().includes(search.toLowerCase()))
-  ), [employees, teamF, roleF, search]);
+  ), [visEmps, teamF, roleF, search]);
 
-  const filtReqs = useMemo(() => requests.filter(r =>
+  const filtReqs = useMemo(() => visReqs.filter(r =>
     (statusF==="all" || r.status===statusF) &&
     (bucketF==="all" || r.bucket===bucketF) &&
     r.employeeName.toLowerCase().includes(search.toLowerCase())
-  ).sort((a,b) => new Date(b.from)-new Date(a.from)), [requests, statusF, bucketF, search]);
+  ).sort((a,b) => new Date(b.from)-new Date(a.from)), [visReqs, statusF, bucketF, search]);
 
   // ─── Actions ────────────────────────────────────────────────────────────────
   async function handleAction(id, action) {
@@ -136,16 +156,36 @@ export default function Dashboard() {
   }
 
   async function submitReq() {
+    setReqError("");
     const emp = employees.find(e => e.id === parseInt(nReq.employeeId));
-    if (!emp || !nReq.from || !nReq.to) return;
-    const days = dbw(nReq.from, nReq.to);
+    if (!emp)                   return setReqError("Choose an employee.");
+    if (!nReq.from || !nReq.to) return setReqError("Choose a start and end date.");
+    if (nReq.to < nReq.from)    return setReqError("The end date is before the start date.");
     setSaving(true);
     try {
-      const res = await client.post('/requests', { userId: emp.id, bucket: nReq.bucket, from: nReq.from, to: nReq.to, days, note: nReq.note });
-      setRequests(p => [res.data, ...p]);
-      setNReq({ employeeId:"", bucket:"vacation", from:"", to:"", note:"" });
+      // The server works out the day count; we only say which days are halves.
+      const one = nReq.from===nReq.to;
+      const res = await client.post('/requests', {
+        userId: emp.id, bucket: nReq.bucket, from: nReq.from, to: nReq.to, note: nReq.note,
+        part: one ? nReq.part : undefined, halfFirst: !one && nReq.halfFirst, halfLast: !one && nReq.halfLast,
+      });
+      const { warning, ...row } = res.data;
+      setRequests(p => [row, ...p]);
+      if (warning) setNotice(warning);
+      setNReq({ employeeId:"", bucket:"vacation", from:"", to:"", note:"", part:"full", halfFirst:false, halfLast:false });
       setModal(null);
-    } catch(err) { console.error(err); }
+    } catch(err) { setReqError(err.response?.data?.error || err.message); }
+    finally { setSaving(false); }
+  }
+
+  async function setEmpStatus(emp, active) {
+    setSaving(true);
+    try {
+      const res = await client.patch(`/employees/${emp.id}/status`, { active });
+      setEmployees(prev => prev.map(e => e.id === emp.id ? res.data : e));
+      if (detailEmp?.id === emp.id) setDetailEmp(res.data);
+      closeModal();
+    } catch(err) { setNotice(err.response?.data?.error || err.message); }
     finally { setSaving(false); }
   }
 
@@ -214,7 +254,7 @@ export default function Dashboard() {
     reader.onload = async evt => {
       try {
         const base64Data = evt.target.result.split(",")[1];
-        const res = await client.post('/pdf/parse', { base64Data, employeeNames: employees.map(e=>e.name) });
+        const res = await client.post('/pdf/parse', { base64Data, employeeNames: employees.filter(e=>e.active!==false).map(e=>e.name) });
         setPdfResult(res.data);
       } catch { setPdfError("Could not parse the PDF. Check that the Anthropic key is configured."); }
       finally { setPdfParsing(false); }
@@ -231,17 +271,18 @@ export default function Dashboard() {
     if (!pdfResult) return;
     const emp = employees.find(e=>e.name===pdfResult.matchedEmployee) || employees.find(e=>e.name.toLowerCase().includes((pdfResult.employeeName||"").toLowerCase()));
     if (!emp||!pdfResult.from||!pdfResult.to) return;
-    const days = pdfResult.days || dbw(pdfResult.from, pdfResult.to);
     setSaving(true);
     try {
-      const res = await client.post('/requests', { userId:emp.id, bucket:pdfResult.bucket||"vacation", from:pdfResult.from, to:pdfResult.to, days, note:pdfResult.note||"", source:"pdf" });
-      setRequests(p => [res.data, ...p]);
+      const res = await client.post('/requests', { userId:emp.id, bucket:pdfResult.bucket||"vacation", from:pdfResult.from, to:pdfResult.to, ...pdfHalfFlags(pdfResult), note:pdfResult.note||"", source:"pdf" });
+      const { warning, ...row } = res.data;
+      if (warning) setNotice(warning);
+      setRequests(p => [row, ...p]);
       setPdfResult(null); setPdfError(""); setModal(null); setTab("requests"); setStatusF("pending");
     } catch(err) { setPdfError("Failed to save request: " + (err.response?.data?.error || err.message)); }
     finally { setSaving(false); }
   }
 
-  const closeModal = () => { setModal(null); setImportRows([]); setImportErr(""); setPdfResult(null); setPdfError(""); setPdfParsing(false); setExpandedBucket(null); setBonusInput(""); setEditEmp(null); setEditForm(null); };
+  const closeModal = () => { setModal(null); setImportRows([]); setImportErr(""); setPdfResult(null); setPdfError(""); setPdfParsing(false); setExpandedBucket(null); setBonusInput(""); setEditEmp(null); setEditForm(null); setReqError(""); setConfirmLeave(false); };
 
   function openEdit(e, emp) {
     e.stopPropagation();
@@ -329,8 +370,8 @@ export default function Dashboard() {
         {/* BUCKET SUMMARY */}
         <div style={{ display:"grid", gridTemplateColumns:"repeat(4,1fr)", gap:14, marginBottom:20 }}>
           {BUCKETS.map(b => {
-            const tu = employees.reduce((s,e) => s+usedDays(e.id,b.key,requests), 0);
-            const ta = employees.reduce((s,e) => s+(e[b.key]?.total||0), 0);
+            const tu = visEmps.reduce((s,e) => s+usedDays(e.id,b.key,requests), 0);
+            const ta = visEmps.reduce((s,e) => s+(e[b.key]?.total||0), 0);
             const pct = ta ? Math.round(tu/ta*100) : 0;
             return (
               <div key={b.key} style={{ background:b.bg, borderRadius:14, padding:"14px 18px", border:`1px solid ${b.light}` }}>
@@ -352,6 +393,7 @@ export default function Dashboard() {
           ))}
         </div>
 
+        {notice && <div style={{ padding:"10px 14px", background:"#FFF8E7", border:"1px solid #f0d98a", borderRadius:9, color:"#8a5a00", fontSize:13, marginBottom:12, display:"flex", justifyContent:"space-between", gap:12 }}><span>⚠️ {notice}</span><button onClick={()=>setNotice("")} style={{ background:"none", border:"none", cursor:"pointer", color:"#8a5a00" }}>✕</button></div>}
         {/* FILTERS */}
         <div style={{ display:"flex", gap:8, marginBottom:14, alignItems:"center", flexWrap:"wrap" }}>
           <div style={{ position:"relative", maxWidth:260 }}>
@@ -364,6 +406,7 @@ export default function Dashboard() {
                 {TEAMS.map(d=><button key={d} onClick={()=>setTeamF(d)} style={{ padding:"6px 11px", borderRadius:7, border:"1px solid", fontSize:11, fontWeight:500, cursor:"pointer", fontFamily:"inherit", background:teamF===d?"#009cbd":"#fff", color:teamF===d?"#fff":"#666", borderColor:teamF===d?"#009cbd":"#b8dde5" }}>{d}</button>)}
               </div>
               <span style={{ color:"#ddd" }}>|</span>
+              {isAdmin && <label style={{ display:"flex", alignItems:"center", gap:5, fontSize:11, color:"#666", cursor:"pointer" }}><input type="checkbox" checked={showFormer} onChange={e=>setShowFormer(e.target.checked)}/>Show former employees</label>}
               {ROLES_F.map(r=><button key={r} onClick={()=>setRoleF(r)} style={{ padding:"6px 11px", borderRadius:7, border:"1px solid", fontSize:11, fontWeight:500, cursor:"pointer", fontFamily:"inherit", background:roleF===r?"#009cbd":"#fff", color:roleF===r?"#fff":"#666", borderColor:roleF===r?"#009cbd":"#b8dde5", textTransform:"capitalize" }}>{r}</button>)}
             </>
           ) : (
@@ -406,8 +449,9 @@ export default function Dashboard() {
                           </div>
                           <div style={{ display:"flex", gap:4, marginTop:2, flexWrap:"wrap" }}>
                             <span style={{ fontSize:10, color:"#aaa", textTransform:"capitalize" }}>{emp.role}</span>
-                            {!vacEligible(emp) && <span style={{ fontSize:9, fontWeight:700, background:"#FFF8E7", color:"#B76E00", padding:"1px 5px", borderRadius:4 }}>Vac accrual starts {new Date(new Date(emp.startDate).setMonth(new Date(emp.startDate).getMonth()+6)).toLocaleDateString("en-US",{month:"short",year:"numeric"})}</span>}
-                            {!othEligible(emp) && <span style={{ fontSize:9, fontWeight:700, background:"#F3E8F7", color:"#009cbd", padding:"1px 5px", borderRadius:4 }}>Eligible {new Date(new Date(emp.startDate).getTime()+90*86400000).toLocaleDateString("en-US",{month:"short",day:"numeric"})}</span>}
+                            {emp.active===false && <span style={{ fontSize:9, fontWeight:700, background:"#eee", color:"#777", padding:"1px 5px", borderRadius:4 }}>Former{emp.endDate?` · left ${fdUTC(emp.endDate)}`:""}</span>}
+                            {!vacEligible(emp) && <span style={{ fontSize:9, fontWeight:700, background:"#FFF8E7", color:"#B76E00", padding:"1px 5px", borderRadius:4 }}>Vac accrual starts {fdUTC(vacDate(emp))}</span>}
+                            {!othEligible(emp) && <span style={{ fontSize:9, fontWeight:700, background:"#F3E8F7", color:"#009cbd", padding:"1px 5px", borderRadius:4 }}>Eligible {fdUTC(otherDate(emp))}</span>}
                           </div>
                         </div>
 
@@ -468,9 +512,10 @@ export default function Dashboard() {
                       <div>
                         <div style={{ display:"flex", alignItems:"center", gap:7 }}>
                           <p style={{ margin:0, fontWeight:600, fontSize:14, color:"#111111" }}>{req.employeeName}</p>
+                          {req.employeeActive===false && <span style={{ padding:"2px 6px", background:"#eee", borderRadius:4, fontSize:10, fontWeight:700, color:"#777" }}>Former</span>}
                           {req.source==="pdf" && <span style={{ padding:"2px 6px", background:"#FFF8E7", borderRadius:4, fontSize:10, fontWeight:700, color:"#B76E00" }}>📄 PDF</span>}
                         </div>
-                        <p style={{ margin:"2px 0 0", fontSize:11, color:"#aaa" }}>{req.days} day{req.days!==1?"s":""} · {req.from!==req.to?`${fd(req.from)} – ${fd(req.to)}`:fd(req.from)}</p>
+                        <p style={{ margin:"2px 0 0", fontSize:11, color:"#aaa" }}>{fmt(req.days)} day{req.days!==1?"s":""}{req.halfDayNote?` (${req.halfDayNote})`:""} · {req.from!==req.to?`${fd(req.from)} – ${fd(req.to)}`:fd(req.from)}</p>
                       </div>
                     </div>
                     <div style={{ display:"flex", alignItems:"center", gap:8, flexWrap:"wrap" }}>
@@ -509,6 +554,7 @@ export default function Dashboard() {
               </div>
               {[
                 { title:"Vacation Accrual", color:"#009cbd", bg:"#E8F5EE", light:"#C8E6D5", items:["Accrues at your personal rate per pay period (semi-monthly: 15th & last day of month, 24 periods/year)","Accrual begins 6 months after hire date","Accrual pauses once balance reaches 15 days — resumes when days are used","Vacation can go negative (borrowing against future accrual)","Cannot be cashed out","Bonus days may be awarded above the cap by management"] },
+                { title:"Half Days", color:"#009cbd", bg:"#E8F5EE", light:"#C8E6D5", items:["Half days (0.5) are allowed for every leave type","Single day: choose morning off or afternoon off","Several days: the first and/or last day can be a half day","Only business days (Mon–Fri) count"] },
                 { title:"Vacation Rollover", color:"#006d82", bg:"#E3EEF7", light:"#B8D4EA", items:["Up to 5 vacation days may roll over to the following year","Rolled-over days expire March 31 — use it or lose it","Unused rollover days after March 31 are forfeited (no cash out)"] },
                 { title:"Sick Days",         color:"#006d82", bg:"#E3EEF7", light:"#B8D4EA", items:["5 sick days granted per year, reset to 0 on January 1","Eligible to use after 90 days of employment","Do not roll over — unused days are forfeited at year end","Cannot go negative"] },
                 { title:"Personal Days",     color:"#009cbd", bg:"#F3E8F7", light:"#DDB8EB", items:["2 personal days granted per year, reset to 0 on January 1","Eligible to use after 90 days of employment","Do not roll over — unused days are forfeited at year end","Cannot go negative"] },
@@ -553,8 +599,8 @@ export default function Dashboard() {
               </div>
               {(!vacEligible(detailEmp)||!othEligible(detailEmp)) && (
                 <div style={{ padding:"10px 13px", background:"#FFF8E7", borderRadius:9, border:"1px solid #FDECC8", marginBottom:14 }}>
-                  {!vacEligible(detailEmp) && <p style={{ margin:0, fontSize:12, color:"#B76E00" }}>⏳ <b>Vacation accrual</b> starts {new Date(new Date(detailEmp.startDate).setMonth(new Date(detailEmp.startDate).getMonth()+6)).toLocaleDateString("en-US",{month:"long",day:"numeric",year:"numeric"})}</p>}
-                  {!othEligible(detailEmp) && <p style={{ margin:!vacEligible(detailEmp)?"4px 0 0":0, fontSize:12, color:"#B76E00" }}>⏳ <b>Sick / Personal / Float</b> eligible after {new Date(new Date(detailEmp.startDate).getTime()+90*86400000).toLocaleDateString("en-US",{month:"long",day:"numeric",year:"numeric"})}</p>}
+                  {!vacEligible(detailEmp) && <p style={{ margin:0, fontSize:12, color:"#B76E00" }}>⏳ <b>Vacation accrual</b> starts {fdUTC(vacDate(detailEmp), true)}</p>}
+                  {!othEligible(detailEmp) && <p style={{ margin:!vacEligible(detailEmp)?"4px 0 0":0, fontSize:12, color:"#B76E00" }}>⏳ <b>Sick / Personal / Float</b> eligible from {fdUTC(otherDate(detailEmp), true)}</p>}
                 </div>
               )}
               {isManager && (
@@ -659,7 +705,7 @@ export default function Dashboard() {
               {pdfResult && !pdfParsing && (() => {
                 const emp = employees.find(e=>e.name===pdfResult.matchedEmployee) || employees.find(e=>e.name.toLowerCase().includes((pdfResult.employeeName||"").toLowerCase()));
                 const b   = bk(pdfResult.bucket);
-                const days = pdfResult.days || (pdfResult.from&&pdfResult.to?dbw(pdfResult.from,pdfResult.to):0);
+                const days = pdfResult.from&&pdfResult.to ? calcDays(pdfResult.from, pdfResult.to, pdfHalfFlags(pdfResult)) : 0;
                 const confColor = pdfResult.confidence==="high"?"#009cbd":pdfResult.confidence==="medium"?"#B76E00":"#C0392B";
                 const confBg    = pdfResult.confidence==="high"?"#E8F5EE":pdfResult.confidence==="medium"?"#FFF8E7":"#FEECEC";
                 return (
@@ -720,13 +766,20 @@ export default function Dashboard() {
                 <button onClick={closeModal} style={{ background:"none", border:"none", fontSize:18, cursor:"pointer", color:"#aaa" }}>✕</button>
               </div>
               {[
-                {l:"Employee",   el:<select value={nReq.employeeId} onChange={e=>setNReq(p=>({...p,employeeId:e.target.value}))} style={IS}><option value="">Select…</option>{employees.map(e=><option key={e.id} value={e.id}>{e.name}</option>)}</select>},
+                {l:"Employee",   el:<select value={nReq.employeeId} onChange={e=>setNReq(p=>({...p,employeeId:e.target.value}))} style={IS}><option value="">Select…</option>{employees.filter(e=>e.active!==false).map(e=><option key={e.id} value={e.id}>{e.name}</option>)}</select>},
                 {l:"Leave Type", el:<select value={nReq.bucket} onChange={e=>setNReq(p=>({...p,bucket:e.target.value}))} style={IS}>{BUCKETS.map(b=><option key={b.key} value={b.key}>{b.label}</option>)}</select>},
                 {l:"From",       el:<input type="date" value={nReq.from} onChange={e=>setNReq(p=>({...p,from:e.target.value}))} style={IS}/>},
                 {l:"To",         el:<input type="date" value={nReq.to}   onChange={e=>setNReq(p=>({...p,to:e.target.value}))}   style={IS}/>},
                 {l:"Note",       el:<input type="text" placeholder="Optional note…" value={nReq.note} onChange={e=>setNReq(p=>({...p,note:e.target.value}))} style={IS}/>},
               ].map(({l,el})=><div key={l} style={{ marginBottom:13 }}><label style={LS}>{l}</label>{el}</div>)}
-              {nReq.from&&nReq.to&&nReq.from<=nReq.to && <div style={{ padding:"9px 13px", background:"#e4f4f8", borderRadius:9, marginBottom:13, fontSize:13, color:"#555" }}>📅 {dbw(nReq.from,nReq.to)} day(s) requested</div>}
+              {nReq.from&&nReq.to&&nReq.from<=nReq.to && (nReq.from===nReq.to
+                ? <div style={{ marginBottom:13 }}><label style={LS}>Day length</label><select value={nReq.part} onChange={e=>setNReq(p=>({...p,part:e.target.value}))} style={IS}><option value="full">Full day</option><option value="am">Half day – morning off</option><option value="pm">Half day – afternoon off</option></select></div>
+                : <div style={{ display:"flex", gap:16, marginBottom:13, fontSize:12, color:"#555", flexWrap:"wrap" }}>
+                    <label style={{ display:"flex", alignItems:"center", gap:5 }}><input type="checkbox" checked={nReq.halfFirst} onChange={e=>setNReq(p=>({...p,halfFirst:e.target.checked}))}/>First day is a half day</label>
+                    <label style={{ display:"flex", alignItems:"center", gap:5 }}><input type="checkbox" checked={nReq.halfLast}  onChange={e=>setNReq(p=>({...p,halfLast:e.target.checked}))}/>Last day is a half day</label>
+                  </div>)}
+              {nReq.from&&nReq.to&&nReq.from<=nReq.to && <div style={{ padding:"9px 13px", background:"#e4f4f8", borderRadius:9, marginBottom:13, fontSize:13, color:"#555" }}>📅 {fmt(calcDays(nReq.from,nReq.to,nReq))} day(s) requested (Mon–Fri only)</div>}
+              {reqError && <div style={{ padding:"9px 13px", background:"#FEECEC", borderRadius:9, marginBottom:13, fontSize:13, color:"#C0392B" }}>⚠️ {reqError}</div>}
               <button onClick={submitReq} disabled={saving} style={{ width:"100%", padding:"11px", background:saving?"#b8dde5":"#009cbd", border:"none", borderRadius:10, color:"#fff", fontWeight:700, fontSize:14, cursor:saving?"default":"pointer", fontFamily:"inherit" }}>{saving?"Submitting…":"Submit Request"}</button>
             </div>
           )}
@@ -781,6 +834,15 @@ export default function Dashboard() {
                   { l:"Accrual Rate (hrs/period)",  el:<input type="number" step="0.01" value={editForm.accrualRate} onChange={e=>setEditForm(p=>({...p,accrualRate:+e.target.value}))} style={IS}/> },
                 ].map(({l,el})=><div key={l}><label style={LS}>{l}</label>{el}</div>)}
               </div>
+              {editEmp && user?.email!==editEmp.email && (
+                <div style={{ marginBottom:14, padding:"10px 12px", background:"#f6f6f6", borderRadius:9, fontSize:12, color:"#555" }}>
+                  {editEmp.active===false
+                    ? <>Left Illuminate{editEmp.endDate?` on ${fdUTC(editEmp.endDate)}`:""}. <button onClick={()=>setEmpStatus(editEmp,true)} disabled={saving} style={{ marginLeft:6, border:"1px solid #ccc", background:"#fff", borderRadius:6, padding:"3px 9px", cursor:"pointer", fontSize:12 }}>Reactivate</button></>
+                    : confirmLeave
+                      ? <>Mark <b>{editEmp.name}</b> as no longer with Illuminate? They disappear from lists and totals; history is kept. <button onClick={()=>setEmpStatus(editEmp,false)} disabled={saving} style={{ marginLeft:6, border:"none", background:"#C0392B", color:"#fff", borderRadius:6, padding:"3px 9px", cursor:"pointer", fontSize:12 }}>Yes, mark as former</button> <button onClick={()=>setConfirmLeave(false)} style={{ marginLeft:4, border:"1px solid #ccc", background:"#fff", borderRadius:6, padding:"3px 9px", cursor:"pointer", fontSize:12 }}>Cancel</button></>
+                      : <button onClick={()=>setConfirmLeave(true)} style={{ border:"1px solid #ccc", background:"#fff", borderRadius:6, padding:"4px 10px", cursor:"pointer", fontSize:12 }}>Mark as former employee…</button>}
+                </div>
+              )}
               <button onClick={submitEditEmp} disabled={saving} style={{ width:"100%", padding:"11px", background:saving?"#b8dde5":"#009cbd", border:"none", borderRadius:10, color:"#fff", fontWeight:700, fontSize:14, cursor:saving?"default":"pointer", fontFamily:"inherit" }}>
                 {saving ? "Saving…" : "Save Changes"}
               </button>

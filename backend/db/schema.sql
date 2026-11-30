@@ -9,7 +9,9 @@ CREATE TABLE IF NOT EXISTS users (
   hire_date    DATE,
   accrual_rate DECIMAL(5,2)   NOT NULL DEFAULT 3.33,
   cognito_sub  VARCHAR(255)   UNIQUE,
-  manager_id   INTEGER        REFERENCES users(id)
+  manager_id   INTEGER        REFERENCES users(id),
+  active       BOOLEAN        NOT NULL DEFAULT TRUE,
+  end_date     DATE
 );
 
 CREATE TABLE IF NOT EXISTS pto_balances (
@@ -30,6 +32,7 @@ CREATE TABLE IF NOT EXISTS pto_requests (
   days        DECIMAL(5,1)   NOT NULL,
   status      VARCHAR(50)    NOT NULL DEFAULT 'pending',  -- pending | approved | denied
   note        TEXT,
+  half_day_note TEXT,
   source      VARCHAR(50)    DEFAULT 'manual',            -- manual | pdf
   approved_by INTEGER        REFERENCES users(id),
   created_at  TIMESTAMP      DEFAULT NOW(),
