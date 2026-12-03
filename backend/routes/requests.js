@@ -74,6 +74,38 @@ async function carryoverAvailable(userId, year, fromISO) {
   return Math.min(carry, r.rows[0].used);
 }
 
+// Policy checks shared by new and edited requests. excludeId leaves the request
+// being edited out of the totals, so its old dates don't count against its new ones.
+//   -> { error } to refuse, or { warning } (vacation may go below zero, flagged)
+async function policyCheck(emp, bucket, from, days, excludeId = null) {
+  const year = parseInt(from.slice(0, 4));
+  const label = P.BUCKET_LABEL[bucket];
+  if (bucket !== 'vacation') {
+    // Eligible only after hire + 90 days. Compared with the date of the leave, not today.
+    if (emp.hire) {
+      const ok = P.otherEligibleDate(emp.hire);
+      if (from < ok) return { error: `${emp.name} can't use ${label.toLowerCase()} days until ${P.prettyDate(ok)} (90 days after the start date).` };
+    }
+    // Can't go negative
+    const total = await bucketTotal(emp.id, bucket, year);
+    const held  = await heldDays(emp.id, bucket, year, excludeId);
+    if (held + days > total) {
+      const left = Math.max(0, total - held);
+      return { error: `Not enough ${label.toLowerCase()} days for ${year}: ${num(left)} left (${num(held)} of ${num(total)} used or pending), and this request is ${num(days)}.` };
+    }
+    return {};
+  }
+  // Vacation may go negative (borrowing). Allowed, but flagged for the approver.
+  // Rolled-over days count only for leave taken by March 31; after that, only
+  // the part already used by March 31 counts (the rest is forfeited).
+  const regular = await bucketTotal(emp.id, 'vacation', year);
+  const carry   = await carryoverAvailable(emp.id, year, from);
+  const total   = regular + carry;
+  const held    = await heldDays(emp.id, 'vacation', year, excludeId);
+  if (held + days > total) return { warning: `This vacation request takes ${emp.name} ${num(held + days - total)} day(s) below zero for ${year}.` };
+  return {};
+}
+
 // GET /api/requests
 router.get('/', async (req, res, next) => {
   try {
@@ -120,37 +152,9 @@ router.post('/', async (req, res, next) => {
     if (!P.BUCKETS.includes(bucket)) return res.status(400).json({ error: 'Unknown leave type' });
 
     const { days, halfNote } = P.computeDays({ from, to, part, halfFirst: !!halfFirst, halfLast: !!halfLast });
-    const year = parseInt(from.slice(0, 4));
-    const label = P.BUCKET_LABEL[bucket];
-    let warning = null;
-
-    if (bucket !== 'vacation') {
-      // Eligible only after hire + 90 days. Compared with the date of the leave, not today.
-      if (emp.hire) {
-        const ok = P.otherEligibleDate(emp.hire);
-        if (from < ok) {
-          return res.status(400).json({ error: `${emp.name} can't use ${label.toLowerCase()} days until ${P.prettyDate(ok)} (90 days after the start date).` });
-        }
-      }
-      // Can't go negative
-      const total = await bucketTotal(emp.id, bucket, year);
-      const held  = await heldDays(emp.id, bucket, year);
-      if (held + days > total) {
-        const left = Math.max(0, total - held);
-        return res.status(400).json({ error: `Not enough ${label.toLowerCase()} days for ${year}: ${num(left)} left (${num(held)} of ${num(total)} used or pending), and this request is ${num(days)}.` });
-      }
-    } else {
-      // Vacation may go negative (borrowing). Allowed, but flagged for the approver.
-      // Rolled-over days count only for leave taken by March 31; after that, only
-      // the part already used by March 31 counts (the rest is forfeited).
-      const regular = await bucketTotal(emp.id, 'vacation', year);
-      const carry   = await carryoverAvailable(emp.id, year, from);
-      const total   = regular + carry;
-      const held    = await heldDays(emp.id, 'vacation', year);
-      if (held + days > total) {
-        warning = `This vacation request takes ${emp.name} ${num(held + days - total)} day(s) below zero for ${year}.`;
-      }
-    }
+    const check = await policyCheck(emp, bucket, from, days);
+    if (check.error) return res.status(400).json({ error: check.error });
+    const warning = check.warning || null;
 
     const pdfKey = pdfBase64 ? await pdfStore.save(emp.id, pdfBase64) : null;
 
@@ -264,10 +268,65 @@ router.put('/:id/deny', requireRole('manager', 'admin'), async (req, res, next) 
   } catch (err) { next(err); }
 });
 
-// DELETE /api/requests/:id  (admin only)
+// PUT /api/requests/:id  Body: { from, to, part?, halfFirst?, halfLast? }
+// Change the dates of a request, e.g. when someone takes back part of their PTO.
+// Manager for their direct reports, admin for anyone. The status stays as it was,
+// the days are recounted, and freed days go straight back into the balance.
+// On your own request you can only shorten it (anything longer needs approval).
+// The old dates are kept in the note so there's a record of the change.
+router.put('/:id', requireRole('manager', 'admin'), async (req, res, next) => {
+  try {
+    const r = await query(
+      `SELECT r.id, r.user_id, r.bucket, r.status, r.days::float AS days, COALESCE(r.note,'') AS note,
+              TO_CHAR(r.from_date,'YYYY-MM-DD') AS "from", TO_CHAR(r.to_date,'YYYY-MM-DD') AS "to",
+              u.name, u.active, u.manager_id, TO_CHAR(u.hire_date,'YYYY-MM-DD') AS hire
+         FROM pto_requests r JOIN users u ON u.id = r.user_id WHERE r.id = $1`,
+      [parseInt(req.params.id)]
+    );
+    const row = r.rows[0];
+    if (!row || !canActOn(req, { id: row.user_id, manager_id: row.manager_id })) {
+      return res.status(404).json({ error: 'Request not found' });
+    }
+    if (row.status === 'denied') return res.status(400).json({ error: 'This request was denied, so there is nothing to change.' });
+
+    const { from, to, part, halfFirst, halfLast } = req.body || {};
+    const iso = /^\d{4}-\d{2}-\d{2}$/;
+    if (!iso.test(from || '') || !iso.test(to || '')) return res.status(400).json({ error: 'Choose a start and end date.' });
+    if (to < from) return res.status(400).json({ error: 'The end date is before the start date.' });
+
+    const { days, halfNote } = P.computeDays({ from, to, part, halfFirst: !!halfFirst, halfLast: !!halfLast });
+
+    const own = req.me && row.user_id === req.me.id;
+    if (own && (from < row.from || to > row.to || days > row.days)) {
+      return res.status(403).json({ error: "You can only shorten your own request. To add days, ask another admin or your manager to change it." });
+    }
+
+    const check = await policyCheck({ id: row.user_id, name: row.name, hire: row.hire }, row.bucket, from, days, row.id);
+    if (check.error) return res.status(400).json({ error: check.error });
+
+    const range = (a, b) => (a === b ? P.prettyDate(a) : `${P.prettyDate(a)} – ${P.prettyDate(b)}`);
+    const by = req.me?.name ? ` by ${req.me.name}` : '';
+    const stamp = `Changed ${P.prettyDate(new Date().toISOString().slice(0, 10))}${by}: was ${range(row.from, row.to)}, ${num(row.days)} day${row.days === 1 ? '' : 's'}.`;
+    const note = row.note ? `${row.note} · ${stamp}` : stamp;
+
+    await query(
+      `UPDATE pto_requests SET from_date=$1, to_date=$2, days=$3, half_day_note=$4, note=$5, updated_at=NOW() WHERE id=$6`,
+      [from, to, days, halfNote, note, row.id]
+    );
+    const full = await query(REQUEST_SELECT + ` WHERE r.id = $1`, [row.id]);
+    res.json({ ...full.rows[0], warning: check.warning || null });
+  } catch (err) {
+    if (err instanceof P.PolicyError) return res.status(err.status).json({ error: err.message });
+    next(err);
+  }
+});
+
+// DELETE /api/requests/:id  (admin only). The days go back into the balance.
+// A saved PDF stays in storage (the bucket keeps every file).
 router.delete('/:id', requireRole('admin'), async (req, res, next) => {
   try {
-    await query(`DELETE FROM pto_requests WHERE id=$1`, [req.params.id]);
+    const r = await query(`DELETE FROM pto_requests WHERE id=$1 RETURNING id`, [parseInt(req.params.id)]);
+    if (!r.rows.length) return res.status(404).json({ error: 'Request not found' });
     res.json({ ok: true });
   } catch (err) { next(err); }
 });

@@ -53,6 +53,8 @@ const fdUTC = (s, long) => new Date(s+"T00:00:00Z").toLocaleDateString("en-US",{
 const otherDate = e => e.otherEligibleDate || new Date(new Date(e.startDate+"T00:00:00Z").getTime()+POLICY.otherEligibleDays*86400000).toISOString().slice(0,10);
 const vacDate   = e => { if(e.vacationStartDate) return e.vacationStartDate; const d=new Date(e.startDate+"T00:00:00Z"); d.setUTCMonth(d.getUTCMonth()+POLICY.vacationAccrualStartMo); return d.toISOString().slice(0,10); };
 const pdfHalfFlags = r => { const h=r.halfDay, single=r.from===r.to; return { part: single ? ((h==="am"||h==="pm")?h:(r.days===0.5?"am":"full")) : "full", halfFirst: !single&&(h==="first"||h==="both"), halfLast: !single&&(h==="last"||h==="both") }; };
+// Which days of a saved request are halves, read back from the server's note
+const halfFromNote = r => { const n=(r.halfDayNote||"").toLowerCase(); if(r.from===r.to) return n.includes("morning")?"am":n.includes("afternoon")?"pm":null; const f=n.includes("first"), l=n.includes("last"); return f&&l?"both":f?"first":l?"last":null; };
 const daysSince   = s => Math.floor((new Date()-new Date(s+"T00:00:00"))/86400000);
 const todayISO    = () => new Date().toISOString().slice(0,10);
 const vacEligible = e => !e.startDate || vacDate(e)   <= todayISO();
@@ -120,6 +122,8 @@ export default function Dashboard() {
   const [pdfError,     setPdfError]     = useState("");
   const [pdfData,      setPdfData]      = useState(null);   // base64 of the dropped PDF, saved with the request
   const [pdfBusyId,    setPdfBusyId]    = useState(null);
+  const [editReq,      setEditReq]      = useState(null);   // request being changed: { r, from, to, part, halfFirst, halfLast, back }
+  const [delConfirm,   setDelConfirm]   = useState(false);
   const [isDragging,   setIsDragging]   = useState(false);
   const [saving,       setSaving]       = useState(false);
   const [expandedBucket, setExpandedBucket] = useState(null);
@@ -246,6 +250,55 @@ export default function Dashboard() {
       </span>
     );
   }
+
+  // ─── Change / delete a request ──────────────────────────────────────────────
+  // Managers (their team) and admins can change the dates, e.g. when someone takes
+  // back part of their PTO. Admins can also delete a request. Freed days go back
+  // into the balance right away.
+  function openEditReq(r) {
+    setNotice(""); setReqError(""); setDelConfirm(false);
+    setEditReq({ r, from:r.from, to:r.to, ...pdfHalfFlags({ ...r, halfDay: halfFromNote(r) }), back: modal });
+    setModal("editReq");
+  }
+  function closeEditReq() {
+    const back = editReq?.back;
+    setEditReq(null); setDelConfirm(false); setReqError("");
+    setModal(back==="detail" && detailEmp ? "detail" : null);
+  }
+  async function saveEditReq() {
+    setReqError("");
+    const e = editReq;
+    if (!e.from || !e.to) return setReqError("Choose a start and end date.");
+    if (e.to < e.from)    return setReqError("The end date is before the start date.");
+    setSaving(true);
+    try {
+      const one = e.from===e.to;
+      const res = await client.put(`/requests/${e.r.id}`, {
+        from:e.from, to:e.to, part: one ? e.part : undefined, halfFirst: !one && e.halfFirst, halfLast: !one && e.halfLast,
+      });
+      const { warning, ...row } = res.data;
+      setRequests(prev => prev.map(x => x.id !== row.id ? x : row));
+      const freed = e.r.days - row.days;
+      setNotice(warning || (freed>0 ? `${row.employeeName}: ${fmt(freed)} day${freed!==1?"s":""} given back to ${bk(row.bucket).label.toLowerCase()}.` : ""));
+      closeEditReq();
+    } catch(err) { setReqError(err.response?.data?.error || err.message); }
+    finally { setSaving(false); }
+  }
+  async function deleteReq() {
+    setReqError(""); setSaving(true);
+    const r = editReq.r;
+    try {
+      await client.delete(`/requests/${r.id}`);
+      setRequests(prev => prev.filter(x => x.id !== r.id));
+      setNotice(`Deleted ${r.employeeName}'s request (${r.from===r.to?fd(r.from):`${fd(r.from)} – ${fd(r.to)}`}). ${fmt(r.days)} day${r.days!==1?"s":""} given back.`);
+      closeEditReq();
+    } catch(err) { setReqError(err.response?.data?.error || err.message); }
+    finally { setSaving(false); }
+  }
+  const editBtn = r => isManager && r.status!=="denied" && (
+    <button title="Change the dates or delete this request" onClick={e=>{ e.stopPropagation(); openEditReq(r); }}
+      style={{ padding:"2px 7px", borderRadius:5, border:"1px solid #ddd", background:"#fff", color:"#666", fontSize:11, cursor:"pointer", fontFamily:"inherit", whiteSpace:"nowrap" }}>✏️ Edit</button>
+  );
 
   async function submitReq() {
     setReqError("");
@@ -437,7 +490,7 @@ export default function Dashboard() {
     finally { setSaving(false); }
   }
 
-  const closeModal = () => { setModal(null); setImportRows([]); setImportErr(""); setPdfResult(null); setPdfError(""); setPdfParsing(false); setPdfData(null); setExpandedBucket(null); setBonusInput(""); setEditEmp(null); setEditForm(null); setReqError(""); setConfirmLeave(false); setTermDate(""); setRollPreview(null); setRollError(""); setRollDone(""); };
+  const closeModal = () => { setModal(null); setImportRows([]); setImportErr(""); setPdfResult(null); setPdfError(""); setPdfParsing(false); setPdfData(null); setExpandedBucket(null); setBonusInput(""); setEditEmp(null); setEditForm(null); setReqError(""); setConfirmLeave(false); setTermDate(""); setRollPreview(null); setRollError(""); setRollDone(""); setEditReq(null); setDelConfirm(false); };
 
   function openEdit(e, emp) {
     e.stopPropagation();
@@ -721,6 +774,7 @@ export default function Dashboard() {
                           {req.employeeActive===false && <span style={{ padding:"2px 6px", background:"#eee", borderRadius:4, fontSize:10, fontWeight:700, color:"#777" }}>Former</span>}
                           {req.source==="pdf" && !req.hasPdf && <span title="Imported from a PDF (file not saved)" style={{ padding:"2px 6px", background:"#FFF8E7", borderRadius:4, fontSize:10, fontWeight:700, color:"#B76E00" }}>📄 PDF</span>}
                           {pdfControls(req)}
+                          {editBtn(req)}
                         </div>
                         <p style={{ margin:"2px 0 0", fontSize:11, color:"#aaa" }}>{fmt(req.days)} day{req.days!==1?"s":""}{req.halfDayNote?` (${req.halfDayNote})`:""} · {req.from!==req.to?`${fd(req.from)} – ${fd(req.to)}`:fd(req.from)}</p>
                       </div>
@@ -885,6 +939,7 @@ export default function Dashboard() {
                                 </div>
                                 <div style={{ display:"flex", alignItems:"center", gap:8 }}>
                                   {pdfControls(r)}
+                                  {editBtn(r)}
                                   <span style={{ fontSize:12, fontWeight:600, color:b.color, whiteSpace:"nowrap" }}>{fmt(r.days)} day{r.days!==1?"s":""}</span>
                                 </div>
                               </div>
@@ -982,6 +1037,50 @@ export default function Dashboard() {
               })()}
             </div>
           )}
+
+          {/* CHANGE / DELETE A REQUEST */}
+          {modal==="editReq" && editReq && (() => {
+            const e = editReq, r = e.r, one = e.from===e.to, ok = e.from && e.to && e.from<=e.to;
+            const newDays = ok ? calcDays(e.from, e.to, e) : 0, diff = r.days - newDays;
+            const set = p => setEditReq(x => ({ ...x, ...p }));
+            return (
+              <div style={{ background:"#fff", borderRadius:20, padding:28, width:420, maxHeight:"90vh", overflowY:"auto", boxShadow:"0 20px 60px rgba(0,0,0,0.2)" }}>
+                <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:6 }}>
+                  <h2 style={{ margin:0, fontSize:20 }}>Change Request</h2>
+                  <button onClick={closeEditReq} style={{ background:"none", border:"none", fontSize:18, cursor:"pointer", color:"#aaa" }}>✕</button>
+                </div>
+                <p style={{ margin:"0 0 16px", fontSize:13, color:"#777" }}>
+                  <b style={{ color:"#333" }}>{r.employeeName}</b> · {bk(r.bucket).label} · {r.status}<br/>
+                  Now: {r.from===r.to?fd(r.from):`${fd(r.from)} – ${fd(r.to)}`}, {fmt(r.days)} day{r.days!==1?"s":""}
+                </p>
+                <div style={{ display:"flex", gap:10 }}>
+                  <div style={{ flex:1, marginBottom:13 }}><label style={LS}>From</label><input type="date" value={e.from} onChange={ev=>set({ from:ev.target.value })} style={IS}/></div>
+                  <div style={{ flex:1, marginBottom:13 }}><label style={LS}>To</label><input type="date" value={e.to} onChange={ev=>set({ to:ev.target.value })} style={IS}/></div>
+                </div>
+                {ok && (one
+                  ? <div style={{ marginBottom:13 }}><label style={LS}>Day length</label><select value={e.part} onChange={ev=>set({ part:ev.target.value })} style={IS}><option value="full">Full day</option><option value="am">Half day – morning off</option><option value="pm">Half day – afternoon off</option></select></div>
+                  : <div style={{ display:"flex", gap:16, marginBottom:13, fontSize:12, color:"#555", flexWrap:"wrap" }}>
+                      <label style={{ display:"flex", alignItems:"center", gap:5 }}><input type="checkbox" checked={e.halfFirst} onChange={ev=>set({ halfFirst:ev.target.checked })}/>First day is a half day</label>
+                      <label style={{ display:"flex", alignItems:"center", gap:5 }}><input type="checkbox" checked={e.halfLast}  onChange={ev=>set({ halfLast:ev.target.checked })}/>Last day is a half day</label>
+                    </div>)}
+                {ok && <div style={{ padding:"9px 13px", background:"#e4f4f8", borderRadius:9, marginBottom:13, fontSize:13, color:"#555" }}>
+                  📅 {fmt(newDays)} day(s) (Mon–Fri only){diff>0 ? <> · <b style={{ color:"#006d82" }}>{fmt(diff)} day{diff!==1?"s":""} given back</b></> : diff<0 ? <> · <b style={{ color:"#B76E00" }}>{fmt(-diff)} more day{diff!==-1?"s":""}</b></> : null}
+                </div>}
+                {r.hasPdf && <p style={{ margin:"0 0 13px", fontSize:11, color:"#999" }}>The signed PDF stays attached.{isAdmin ? " To attach the updated form, use ↻ next to View PDF." : ""}</p>}
+                {reqError && <div style={{ padding:"9px 13px", background:"#FEECEC", borderRadius:9, marginBottom:13, fontSize:13, color:"#C0392B" }}>⚠️ {reqError}</div>}
+                <button onClick={saveEditReq} disabled={saving||!ok} style={{ width:"100%", padding:"11px", background:saving||!ok?"#b8dde5":"#009cbd", border:"none", borderRadius:10, color:"#fff", fontWeight:700, fontSize:14, cursor:saving||!ok?"default":"pointer", fontFamily:"inherit" }}>{saving?"Saving…":"Save Changes"}</button>
+                {isAdmin && (!delConfirm
+                  ? <button onClick={()=>setDelConfirm(true)} disabled={saving} style={{ width:"100%", marginTop:10, padding:"9px", background:"#fff", border:"1px solid #F5C6C6", borderRadius:10, color:"#C0392B", fontWeight:600, fontSize:13, cursor:"pointer", fontFamily:"inherit" }}>🗑 Delete this request</button>
+                  : <div style={{ marginTop:10, padding:"12px", background:"#FEECEC", borderRadius:10, fontSize:13, color:"#C0392B" }}>
+                      Delete this request? All {fmt(r.days)} day{r.days!==1?"s":""} go back to {r.employeeName}. This can't be undone.
+                      <div style={{ display:"flex", gap:8, marginTop:10 }}>
+                        <button onClick={()=>setDelConfirm(false)} style={{ flex:1, padding:"8px", background:"#fff", border:"1px solid #ddd", borderRadius:8, cursor:"pointer", fontFamily:"inherit" }}>Cancel</button>
+                        <button onClick={deleteReq} disabled={saving} style={{ flex:1, padding:"8px", background:"#C0392B", border:"none", borderRadius:8, color:"#fff", fontWeight:700, cursor:"pointer", fontFamily:"inherit" }}>{saving?"Deleting…":"Yes, delete"}</button>
+                      </div>
+                    </div>)}
+              </div>
+            );
+          })()}
 
           {/* NEW REQUEST */}
           {modal==="request" && (
